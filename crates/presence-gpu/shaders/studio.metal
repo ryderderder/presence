@@ -134,6 +134,10 @@ struct StudioParams {
     uint  pip_h;
     uint  lower_third_enabled;
     uint  has_lower_third;
+
+    // Depth Anything V2 CoreML ANE 3D Monocular Depth (1.0 = closest near lens, 0.0 = farthest wall)
+    uint  has_depth;
+    float depth_focus;
 };
 
 struct FlowParams {
@@ -613,12 +617,14 @@ kernel void prepare_gimbal_frame(
 }
 
 // ============================================================================
-// KERNEL 3B: DSLR Optical Circular Bokeh Blur (32-Tap Vogel Spiral + Foreground Occlusion Guard)
-// Produces creamy f/1.4 DSLR circular bokeh balls with ZERO foreground shoulder/hair halo bleed!
+// KERNEL 3B: True Physical 3D Z-Depth DSLR Optical Circular Bokeh Blur (48-Tap IGN Vogel Spiral)
+// Driven by CoreML Depth Anything V2 (ANE): Circle-of-Confusion scales physically with |z - z_focus|
+// so nearby desks/chairs blur progressively while distant walls melt into f/1.2 optical bokeh!
 // ============================================================================
 kernel void dslr_bokeh_background(
     texture2d<float, access::sample> clean_tex [[texture(0)]],
     texture2d<float, access::write>  bokeh_tex [[texture(1)]],
+    texture2d<float, access::sample> depth_tex [[texture(2)]],
     constant StudioParams& p                   [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -634,11 +640,29 @@ kernel void dslr_bokeh_background(
         return;
     }
 
-    // Golden-angle Vogel spiral with per-pixel Interleaved Gradient Noise (IGN) phase rotation
-    // (48 taps): eliminates concentric stepping rings on crisp bookshelves for creamy f/1.4 bokeh!
+    // Golden-angle Vogel spiral with per-pixel Interleaved Gradient Noise (IGN) phase rotation (48 taps)
     constexpr float GOLDEN_ANGLE = 2.39996323;
     float aspect = float(bw) / max(float(bh), 1.0);
-    float radius = (0.008 + 0.040 * p.bg_blur_strength);
+    float max_radius = (0.008 + 0.044 * p.bg_blur_strength);
+
+    // Physical thin-lens Circle-of-Confusion from Depth Anything V2!
+    float z_here = 0.0;
+    float coc = 1.0;
+    if (p.has_depth != 0u) {
+        z_here = depth_tex.sample(s, uv).r;
+        float z_focus = (p.depth_focus > 0.05)
+            ? p.depth_focus
+            : depth_tex.sample(s, clamp(float2(p.face_cx, p.face_cy), float2(0.05), float2(0.95))).r;
+        // Objects behind the focal plane defocus proportionally to optical depth delta;
+        // near foreground objects slightly closer than face get gentle cinematic foreground defocus.
+        float dz_behind = max(z_focus - z_here, 0.0);
+        float dz_front  = max(z_here - z_focus - 0.06, 0.0) * 0.50;
+        float dz = max(dz_behind, dz_front);
+        // Smooth optical falloff: near chair/desk (dz ~ 0.08..0.18) blurs softly, far wall (dz > 0.35) melts into full f/1.2 bokeh!
+        coc = clamp(0.14 + 0.86 * smoothstep(0.015, 0.42, dz), 0.14, 1.0);
+    }
+
+    float radius = max_radius * coc;
     float2 r_uv = float2(radius / aspect, radius);
     float ign = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
     float rot_phase = ign * 6.2831853;
@@ -651,15 +675,22 @@ kernel void dslr_bokeh_background(
         float r = sqrt(fi);
         float theta = float(i) * GOLDEN_ANGLE + rot_phase;
         float2 off = float2(cos(theta), sin(theta)) * (r * r_uv);
+        float2 suv = uv + off;
 
-        float4 samp = clean_tex.sample(s, uv + off);
+        float4 samp = clean_tex.sample(s, suv);
         // Strictly reject foreground person pixels from bleeding halos into the blurred background!
         float bg_weight = clamp(1.0 - samp.a * 1.18, 0.0, 1.0);
-        // Gentle optical disc rolloff + specular highlight bokeh bloom
-        float disc_w = 1.0 - 0.15 * r * r;
-        float hi = max(luma(samp.rgb) - 0.68, 0.0);
-        float bokeh_boost = 1.0 + hi * hi * 7.5 * p.bg_blur_strength;
-        float wt = bg_weight * disc_w * bokeh_boost;
+        // Physical Z-occlusion guard: prevent sharp near-plane chair/desk edges from smearing onto blurred far walls!
+        float depth_guard = 1.0;
+        if (p.has_depth != 0u) {
+            float z_s = depth_tex.sample(s, suv).r;
+            depth_guard = 1.0 - smoothstep(0.05, 0.18, z_s - z_here) * 0.72;
+        }
+        // Gentle optical disc rolloff + specular highlight bokeh bloom (circular bokeh balls!)
+        float disc_w = 1.0 - 0.14 * r * r;
+        float hi = max(luma(samp.rgb) - 0.66, 0.0);
+        float bokeh_boost = 1.0 + hi * hi * 8.5 * p.bg_blur_strength * coc;
+        float wt = bg_weight * depth_guard * disc_w * bokeh_boost;
 
         acc += samp.rgb * wt;
         w_sum += wt;

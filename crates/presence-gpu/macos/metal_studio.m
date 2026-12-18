@@ -130,6 +130,9 @@ typedef struct {
     uint32_t pip_h;
     uint32_t lower_third_enabled;
     uint32_t has_lower_third;
+
+    uint32_t has_depth;
+    float depth_focus;
 } PresenceGpuParams;
 
 typedef struct {
@@ -196,6 +199,12 @@ typedef struct {
 @property (nonatomic, assign) uint32_t parsingW;
 @property (nonatomic, assign) uint32_t parsingH;
 @property (nonatomic, assign) BOOL hasFaceParsing;
+
+// Depth Anything V2 3D monocular depth map (R16Unorm: 1.0 = closest to lens, 0.0 = farthest wall)
+@property (nonatomic, strong) id<MTLTexture> depthTex;
+@property (nonatomic, assign) uint32_t depthW;
+@property (nonatomic, assign) uint32_t depthH;
+@property (nonatomic, assign) BOOL hasDepth;
 
 // Multi-media background replacement texture
 @property (nonatomic, strong) id<MTLTexture> bgMediaTex;
@@ -365,6 +374,11 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     _parsingTex = make_tex2d(_device, MTLPixelFormatRGBA8Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
     [_parsingTex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:zeros bytesPerRow:8];
     _parsingW = 2; _parsingH = 2; _hasFaceParsing = NO;
+
+    uint16_t midDepth[4] = {32768, 32768, 32768, 32768};
+    _depthTex = make_tex2d(_device, MTLPixelFormatR16Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
+    [_depthTex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:midDepth bytesPerRow:4];
+    _depthW = 2; _depthH = 2; _hasDepth = NO;
 
     _bgMediaTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
     uint8_t dark[16] = {24, 20, 18, 255, 24, 20, 18, 255, 24, 20, 18, 255, 24, 20, 18, 255};
@@ -693,6 +707,24 @@ void presence_gpu_push_face_parsing(void *handle, const uint8_t *rgba8, uint32_t
     }
 }
 
+void presence_gpu_push_depth(void *handle, const uint16_t *depth_r16, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        if (!handle || !depth_r16 || w == 0 || h == 0) return;
+        PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
+        if (ctx.depthW != w || ctx.depthH != h || !ctx.depthTex) {
+            ctx.depthW = w;
+            ctx.depthH = h;
+            ctx.depthTex = make_tex2d(ctx.device, MTLPixelFormatR16Unorm, w, h,
+                                      MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
+        }
+        [ctx.depthTex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                        mipmapLevel:0
+                          withBytes:depth_r16
+                        bytesPerRow:(NSUInteger)w * sizeof(uint16_t)];
+        ctx.hasDepth = YES;
+    }
+}
+
 void presence_gpu_upload_bg_media(void *handle, const uint8_t *bgra, uint32_t w, uint32_t h) {
     @autoreleasepool {
         if (!handle || !bgra || w == 0 || h == 0) return;
@@ -899,6 +931,7 @@ float presence_gpu_render(void *handle,
         p.pip_w = ctx.pipW;
         p.pip_h = ctx.pipH;
         p.has_lower_third = ctx.hasLowerThird ? 1u : 0u;
+        p.has_depth = ctx.hasDepth ? 1u : 0u;
 
         [ctx ensureOutputTexturesOutW:p.out_w outH:p.out_h prevW:p.preview_w prevH:p.preview_h];
         [ctx ensureSpatialScalerInW:p.src_w inH:p.src_h outW:p.out_w outH:p.out_h];
@@ -925,15 +958,17 @@ float presence_gpu_render(void *handle,
             [enc setTexture:ctx.cleanTex atIndex:0];
             [enc setTexture:ctx.parsingTex atIndex:1];
             [enc setTexture:ctx.styledTex atIndex:2];
+            [enc setTexture:ctx.depthTex atIndex:3];
             [enc setBytes:&p length:sizeof(p) atIndex:0];
             dispatch_2d(enc, ctx.psoFaceStyle, p.src_w, p.src_h);
             activeCleanTex = ctx.styledTex;
         }
 
-        // Pass 1B: DSLR Optical Circular Bokeh Blur
+        // Pass 1B: Physical 3D Z-Depth DSLR Optical Circular Bokeh Blur
         if (p.bg_mode == 1u && p.bg_has_mask != 0u) {
             [enc setTexture:activeCleanTex atIndex:0];
             [enc setTexture:ctx.bokehTex atIndex:1];
+            [enc setTexture:ctx.depthTex atIndex:2];
             [enc setBytes:&p length:sizeof(p) atIndex:0];
             dispatch_2d(enc, ctx.psoBokeh, (uint32_t)ctx.bokehTex.width, (uint32_t)ctx.bokehTex.height);
         }
@@ -1023,6 +1058,7 @@ float presence_gpu_render(void *handle,
         [enc setTexture:ctx.avatarTex atIndex:7];
         [enc setTexture:ctx.pipTex atIndex:8];
         [enc setTexture:ctx.lowerThirdTex atIndex:9];
+        [enc setTexture:ctx.depthTex atIndex:10];
         [enc setBytes:&p length:sizeof(p) atIndex:0];
         dispatch_2d(enc, ctx.psoCasGrade, p.out_w, p.out_h);
 

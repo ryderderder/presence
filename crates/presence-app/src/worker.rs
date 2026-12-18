@@ -2,7 +2,8 @@ use presence_ai::face_mesh::StudioFaceGeometry;
 use presence_ai::face_parsing::SemanticFaceMasks;
 use presence_ai::{BoundingBox, FaceTrackingResult, Point2D, ProcessTelemetry, StudioProcessor};
 use presence_capture::{
-    segment_person_ane, CameraPermission, MacCaptureSession, RawFaceData, SecondaryCameraSession,
+    segment_person_ane, CameraPermission, DepthAnythingEngine, MacCaptureSession, RawFaceData,
+    SecondaryCameraSession,
 };
 use presence_gpu::VtFrameInterpolator;
 use presence_pipeline::StudioConfig;
@@ -23,6 +24,8 @@ pub struct ProcessedCameraPacket {
     pub vt_mid_bgra: Option<Vec<u8>>,
     pub raw_bgra: Vec<u8>,
     pub mask: Option<(u32, u32, Vec<u8>)>,
+    pub depth_map: Option<(u32, u32, Vec<u16>)>,
+    pub depth_focus: f32,
     pub face_masks: Option<SemanticFaceMasks>,
     pub face_geom: StudioFaceGeometry,
     pub pip_frame: Option<(u32, u32, Vec<u8>)>,
@@ -139,11 +142,20 @@ impl StudioWorker {
                 let mut secondary = SecondaryCameraSession::new();
 
                 let mut processor = StudioProcessor::new();
+                let mut depth_engine = DepthAnythingEngine::load_default();
                 let mut vt_interp = VtFrameInterpolator::new();
                 let has_rvm = processor.has_rvm_matting();
 
                 if let Ok(mut o) = out_ref.lock() {
-                    o.neural_backend = processor.neural_backend.clone();
+                    let mut backend = processor.neural_backend.clone();
+                    if depth_engine.is_some() {
+                        if backend.is_empty() {
+                            backend = "DepthAnything V2".to_string();
+                        } else {
+                            backend = format!("{backend} · DepthAnything V2");
+                        }
+                    }
+                    o.neural_backend = backend;
                     o.vt_ml_supported = vt_interp.is_some();
                 }
 
@@ -170,6 +182,9 @@ impl StudioWorker {
                     if let Some(new_dev) = switch_req {
                         capture.start(new_dev.as_deref());
                         processor.reset_temporal_state();
+                        if let Some(d) = &mut depth_engine {
+                            d.reset();
+                        }
                         loop_buf.clear();
                         if let Some(vt) = &mut vt_interp {
                             vt.reset();
@@ -231,6 +246,8 @@ impl StudioWorker {
                                 vt_mid_bgra,
                                 raw_bgra: raw_copy,
                                 mask: lf.mask,
+                                depth_map: None,
+                                depth_focus: 0.72,
                                 face_masks: None,
                                 face_geom: lf.face_geom,
                                 pip_frame,
@@ -264,10 +281,10 @@ impl StudioWorker {
                         let face = convert_face(&cap.face);
                         let run_vt = cfg.frame_gen_enabled && vt_interp.is_some();
 
-                        // 4-Way Parallel Overlap on Apple Silicon:
-                        // (478-pt Optical Gaze -> Apple VT ML) || RVM ResNet50 || Apple ANE PersonSeg || BiSeNet
+                        // 5-Way Frontier Apple Silicon Parallel Overlap:
+                        // (Gaze360 3D + 478-pt Optical -> Apple VT ML) || RVM-R50 || Apple ANE Seg || CoreML DepthAnythingV2 || BiSeNet
                         let (ai_out, (vt_mid_bgra, vt_interp_ms)) = processor
-                            .process_camera_stage_with_hooks(
+                            .process_camera_stage_frontier(
                                 &cap.frame,
                                 &face,
                                 &cfg,
@@ -279,6 +296,11 @@ impl StudioWorker {
                                     }
                                 },
                                 || segment_person_ane(&cap.frame.data, w, h, false),
+                                || {
+                                    depth_engine
+                                        .as_mut()
+                                        .and_then(|d| d.estimate_depth(&cap.frame.data, w, h))
+                                },
                             );
 
                         let mask = ai_out.rvm_mask.or_else(|| {
@@ -317,6 +339,8 @@ impl StudioWorker {
                             vt_mid_bgra,
                             raw_bgra: cap.frame.data,
                             mask,
+                            depth_map: ai_out.depth_map,
+                            depth_focus: ai_out.depth_focus,
                             face_masks: ai_out.face_masks,
                             face_geom: ai_out.face_geom,
                             pip_frame,

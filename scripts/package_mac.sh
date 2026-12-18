@@ -23,11 +23,14 @@ mkdir -p "$APP_DIR/Contents/MacOS" \
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Presence"
 
 if [ -d "$ROOT_DIR/models" ]; then
-    for m in face_landmarks.onnx face_parsing.onnx rvm_resnet50_fp32.onnx; do
+    for m in face_landmarks.onnx face_parsing.onnx rvm_resnet50_fp32.onnx mobileone_s0_gaze.onnx; do
         if [ -f "$ROOT_DIR/models/$m" ]; then
             cp -f "$ROOT_DIR/models/$m" "$APP_DIR/Contents/Resources/models/"
         fi
     done
+    if [ -d "$ROOT_DIR/models/DepthAnythingV2SmallF16.mlpackage" ]; then
+        cp -R "$ROOT_DIR/models/DepthAnythingV2SmallF16.mlpackage" "$APP_DIR/Contents/Resources/models/"
+    fi
 fi
 
 if [ -d "$ROOT_DIR/assets/luts" ]; then
@@ -54,9 +57,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key>
     <string>dev.presence.studio</string>
     <key>CFBundleVersion</key>
-    <string>0.6.0</string>
+    <string>0.7.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.6.0</string>
+    <string>0.7.0</string>
     <key>CFBundleExecutable</key>
     <string>Presence</string>
     <key>CFBundleIconFile</key>

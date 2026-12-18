@@ -79,6 +79,7 @@ pub(crate) struct PresenceApp {
     pub(crate) last_source_arrival: Option<Instant>,
     pub(crate) last_output_instant: Option<Instant>,
     pub(crate) last_tick_instant: Instant,
+    pub(crate) last_depth_focus: f32,
     pub(crate) source_period_s: f32,
     pub(crate) src_w: u32,
     pub(crate) src_h: u32,
@@ -218,6 +219,7 @@ impl PresenceApp {
             last_source_arrival: None,
             last_output_instant: None,
             last_tick_instant: Instant::now(),
+            last_depth_focus: 0.72,
             source_period_s: 1.0 / 30.0,
             src_w: 1280,
             src_h: 720,
@@ -737,11 +739,15 @@ impl PresenceApp {
 
             self.last_face = packet.face;
             self.last_face_geom = packet.face_geom;
+            self.last_depth_focus = packet.depth_focus;
             self.telemetry = packet.telemetry;
 
             if let Some(gpu) = &mut self.gpu {
                 if let Some((mw, mh, mask_data)) = &packet.mask {
                     gpu.push_person_mask(mask_data, *mw, *mh);
+                }
+                if let Some((dw, dh, depth_data)) = &packet.depth_map {
+                    gpu.push_depth_map(depth_data, *dw, *dh);
                 }
                 if let Some(fm) = &packet.face_masks {
                     gpu.push_face_parsing_masks(&fm.rgba, fm.width, fm.height);
@@ -939,6 +945,8 @@ impl PresenceApp {
             pip_h: 0,
             lower_third_enabled: u32::from(self.config.lower_third_enabled),
             has_lower_third: 0,
+            has_depth: 0,
+            depth_focus: self.last_depth_focus,
         };
 
         if let Some(gpu) = &mut self.gpu {
@@ -2506,7 +2514,11 @@ impl Render for PresenceApp {
             "hdr-eye",
             "Eye Contact",
             if cfg.eye_contact_enabled {
-                format!("478-pt Neural · {:.0}%", cfg.eye_contact_strength * 100.0)
+                if let Some((gp, gy)) = self.telemetry.gaze3d_deg {
+                    format!("Gaze360 3D · P {:+.0}° Y {:+.0}°", gp, gy)
+                } else {
+                    format!("Gaze360 3D · {:.0}%", cfg.eye_contact_strength * 100.0)
+                }
             } else {
                 "Off".to_string()
             },

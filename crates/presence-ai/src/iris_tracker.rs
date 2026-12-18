@@ -315,11 +315,12 @@ pub(crate) fn detect_iris_center(
         max_y = max_y.max(p.y);
     }
 
-    // Margin away from inner/outer corner shadows (caruncle/eyelash corners)
+    // Margin away from inner/outer corner shadows AND the dark upper lash line!
     let x_trim = eye_w * 0.14;
+    let y_top_trim = ((max_y - min_y) * 0.22).clamp(1.5, 5.0);
     let x0 = ((min_x + x_trim).floor() as isize).max(0) as usize;
     let x1 = ((max_x - x_trim).ceil() as isize).min((w - 1) as isize) as usize;
-    let y0 = (min_y.floor() as isize).max(0) as usize;
+    let y0 = ((min_y + y_top_trim).floor() as isize).max(0) as usize;
     let y1 = (max_y.ceil() as isize).min((h - 1) as isize) as usize;
     if x1 <= x0 + 2 || y1 <= y0 + 1 {
         return None;

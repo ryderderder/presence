@@ -151,6 +151,10 @@ pub struct MetalStudioParams {
     pub pip_h: u32,
     pub lower_third_enabled: u32,
     pub has_lower_third: u32,
+
+    // Depth Anything V2 CoreML ANE 3D Monocular Depth
+    pub has_depth: u32,
+    pub depth_focus: f32,
 }
 
 impl Default for MetalStudioParams {
@@ -267,6 +271,8 @@ impl Default for MetalStudioParams {
             pip_h: 0,
             lower_third_enabled: 0,
             has_lower_third: 0,
+            has_depth: 0,
+            depth_focus: 0.0,
         }
     }
 }
@@ -293,6 +299,12 @@ mod ffi {
         pub fn presence_gpu_push_face_parsing(
             handle: *mut c_void,
             rgba8: *const u8,
+            w: u32,
+            h: u32,
+        );
+        pub fn presence_gpu_push_depth(
+            handle: *mut c_void,
+            depth_r16: *const u16,
             w: u32,
             h: u32,
         );
@@ -429,6 +441,16 @@ impl MetalStudioEngine {
         #[cfg(target_os = "macos")]
         unsafe {
             ffi::presence_gpu_push_face_parsing(self.handle, rgba8.as_ptr(), width, height);
+        }
+    }
+
+    pub fn push_depth_map(&mut self, depth_r16: &[u16], width: u32, height: u32) {
+        if depth_r16.len() < (width * height) as usize || width == 0 || height == 0 {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::presence_gpu_push_depth(self.handle, depth_r16.as_ptr(), width, height);
         }
     }
 

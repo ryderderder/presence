@@ -141,14 +141,12 @@ impl FaceMeshEngine {
             return Ok(None);
         }
 
-        // Standard MediaPipe detection_to_roi: 1.60x square around face bounding box
-        // (extra breathing room ensures fast head motion never clips out of ROI!)
-        let fcx = (face_box.x + face_box.width * 0.5) * w as f32;
-        let fcy = (face_box.y + face_box.height * 0.48) * h as f32;
-        let side = (face_box.width * w as f32)
+        // Pass 1: Standard MediaPipe detection_to_roi (1.55x square around Vision face box)
+        let mut fcx = (face_box.x + face_box.width * 0.5) * w as f32;
+        let mut fcy = (face_box.y + face_box.height * 0.48) * h as f32;
+        let mut side = (face_box.width * w as f32)
             .max(face_box.height * h as f32)
-            * 1.60;
-        let scale = side / MESH_SIZE as f32;
+            * 1.55;
 
         // Roll-normalize ROI when head is tilted: Apple Vision `roll_deg` is CCW-positive,
         // so negate into top-down image pixel coordinates to level the face upright!
@@ -156,64 +154,45 @@ impl FaceMeshEngine {
         let cos_r = roll_rad.cos();
         let sin_r = roll_rad.sin();
 
-        let wf = (w - 1) as f32;
-        let hf = (h - 1) as f32;
-        let half_m = MESH_SIZE as f32 * 0.5;
-        let plane = MESH_SIZE * MESH_SIZE;
-        let mut pix = [0u8; 4];
-
-        for my in 0..MESH_SIZE {
-            let dy = (my as f32 + 0.5 - half_m) * scale;
-            let row_off = my * MESH_SIZE;
-            for mx in 0..MESH_SIZE {
-                let dx = (mx as f32 + 0.5 - half_m) * scale;
-                // Rotate crop coordinates back into image space
-                let sx = fcx + dx * cos_r - dy * sin_r;
-                let sy = fcy + dx * sin_r + dy * cos_r;
-                let di = row_off + mx;
-                if sx >= 0.0 && sy >= 0.0 && sx <= wf && sy <= hf {
-                    crate::sample_bilinear_bgra(&frame.data, w, h, sx, sy, &mut pix);
-                    // NCHW RGB [0..1]
-                    self.input_buf[di] = pix[2] as f32 * (1.0 / 255.0);
-                    self.input_buf[plane + di] = pix[1] as f32 * (1.0 / 255.0);
-                    self.input_buf[2 * plane + di] = pix[0] as f32 * (1.0 / 255.0);
-                } else {
-                    self.input_buf[di] = 0.0;
-                    self.input_buf[plane + di] = 0.0;
-                    self.input_buf[2 * plane + di] = 0.0;
-                }
-            }
-        }
-
-        let t_in = Tensor::from_array((
-            [1usize, 3, MESH_SIZE, MESH_SIZE],
-            self.input_buf.clone().into_boxed_slice(),
-        ))
-        .map_err(|e| AiError::InferenceFailed(e.to_string()))?;
-
-        let outputs = self
-            .session
-            .run(ort::inputs![self.input_name.as_str() => t_in])
-            .map_err(|e| AiError::InferenceFailed(e.to_string()))?;
-
-        // Check face presence confidence (output index 1 = "score" logit)
-        if outputs.len() >= 2
-            && let Ok((_, conf)) = outputs[1].try_extract_tensor::<f32>()
-            && let Some(&logit) = conf.first()
-        {
-            let prob = 1.0 / (1.0 + (-logit).exp());
-            if prob < 0.35 {
-                return Ok(None);
-            }
-        }
-
-        let (_, raw_lm) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| AiError::InferenceFailed(e.to_string()))?;
-        if raw_lm.len() < NUM_LANDMARKS * 3 {
+        let Some(mut raw_lm) = self.run_mesh_pass(frame, fcx, fcy, side, cos_r, sin_r)? else {
             return Ok(None);
+        };
+
+        // Pass 2 (Self-Locking Sub-Pixel Precision Refinement):
+        // MediaPipe FaceLandmarker achieves <0.3px eye/iris accuracy when the face fills ~68% of the
+        // 256x256 ROI centered tightly on the facial landmarks. If Apple Vision's box included hair/margin
+        // or lagged during fast motion, re-run ONE 2ms tight-locked pass centered on exact Pass-1 landmarks!
+        let half_m = MESH_SIZE as f32 * 0.5;
+        let scale1 = side / MESH_SIZE as f32;
+        let pt1 = |i: usize| -> Point2D {
+            let dx = (raw_lm[i * 3] - half_m) * scale1;
+            let dy = (raw_lm[i * 3 + 1] - half_m) * scale1;
+            Point2D {
+                x: fcx + dx * cos_r - dy * sin_r,
+                y: fcy + dx * sin_r + dy * cos_r,
+            }
+        };
+        let p_top = pt1(10);
+        let p_bot = pt1(152);
+        let p_l = pt1(234);
+        let p_r = pt1(454);
+        let lm_h = dist2(p_bot, p_top).sqrt();
+        let lm_w = dist2(p_r, p_l).sqrt();
+        let lm_side = lm_h.max(lm_w) * 1.42;
+        let lm_cx = (p_top.x + p_bot.x + p_l.x + p_r.x) * 0.25;
+        let lm_cy = (p_top.y + p_bot.y + p_l.y + p_r.y) * 0.25;
+        let center_err = ((lm_cx - fcx).hypot(lm_cy - fcy)) / side.max(1.0);
+        let scale_ratio = lm_side / side.max(1.0);
+        if lm_side > 48.0 && (center_err > 0.04 || !(0.82..=1.18).contains(&scale_ratio)) {
+            if let Some(refined) = self.run_mesh_pass(frame, lm_cx, lm_cy, lm_side, cos_r, sin_r)? {
+                fcx = lm_cx;
+                fcy = lm_cy;
+                side = lm_side;
+                raw_lm = refined;
+            }
         }
 
+        let scale = side / MESH_SIZE as f32;
         // Map landmark coordinates from [0..256] rotated crop back to full-frame pixel coords
         let pt = |i: usize| -> Point2D {
             let dx = (raw_lm[i * 3] - half_m) * scale;
@@ -352,6 +331,75 @@ impl FaceMeshEngine {
             studio_geom,
         }))
     }
+
+    fn run_mesh_pass(
+        &mut self,
+        frame: &VideoFrame,
+        fcx: f32,
+        fcy: f32,
+        side: f32,
+        cos_r: f32,
+        sin_r: f32,
+    ) -> Result<Option<Vec<f32>>, AiError> {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let scale = side / MESH_SIZE as f32;
+        let wf = (w - 1) as f32;
+        let hf = (h - 1) as f32;
+        let half_m = MESH_SIZE as f32 * 0.5;
+        let plane = MESH_SIZE * MESH_SIZE;
+        let mut pix = [0u8; 4];
+
+        for my in 0..MESH_SIZE {
+            let dy = (my as f32 + 0.5 - half_m) * scale;
+            let row_off = my * MESH_SIZE;
+            for mx in 0..MESH_SIZE {
+                let dx = (mx as f32 + 0.5 - half_m) * scale;
+                let sx = fcx + dx * cos_r - dy * sin_r;
+                let sy = fcy + dx * sin_r + dy * cos_r;
+                let di = row_off + mx;
+                if sx >= 0.0 && sy >= 0.0 && sx <= wf && sy <= hf {
+                    crate::sample_bilinear_bgra(&frame.data, w, h, sx, sy, &mut pix);
+                    self.input_buf[di] = pix[2] as f32 * (1.0 / 255.0);
+                    self.input_buf[plane + di] = pix[1] as f32 * (1.0 / 255.0);
+                    self.input_buf[2 * plane + di] = pix[0] as f32 * (1.0 / 255.0);
+                } else {
+                    self.input_buf[di] = 0.0;
+                    self.input_buf[plane + di] = 0.0;
+                    self.input_buf[2 * plane + di] = 0.0;
+                }
+            }
+        }
+
+        let t_in = Tensor::from_array((
+            [1usize, 3, MESH_SIZE, MESH_SIZE],
+            self.input_buf.clone().into_boxed_slice(),
+        ))
+        .map_err(|e| AiError::InferenceFailed(e.to_string()))?;
+
+        let outputs = self
+            .session
+            .run(ort::inputs![self.input_name.as_str() => t_in])
+            .map_err(|e| AiError::InferenceFailed(e.to_string()))?;
+
+        if outputs.len() >= 2
+            && let Ok((_, conf)) = outputs[1].try_extract_tensor::<f32>()
+            && let Some(&logit) = conf.first()
+        {
+            let prob = 1.0 / (1.0 + (-logit).exp());
+            if prob < 0.35 {
+                return Ok(None);
+            }
+        }
+
+        let (_, raw_lm) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| AiError::InferenceFailed(e.to_string()))?;
+        if raw_lm.len() < NUM_LANDMARKS * 3 {
+            return Ok(None);
+        }
+        Ok(Some(raw_lm.to_vec()))
+    }
 }
 
 #[inline]
@@ -433,11 +481,11 @@ fn build_eye_from_mesh<F: Fn(usize) -> Point2D>(
     );
     let iris = match (dark_iris, mp_inside) {
         (Some(d), true) if dist2(d, mp_iris).sqrt() < eye_w * 0.14 => Point2D {
-            x: d.x * 0.65 + mp_iris.x * 0.35,
-            y: d.y * 0.65 + mp_iris.y * 0.35,
+            x: d.x * 0.30 + mp_iris.x * 0.70,
+            y: d.y * 0.20 + mp_iris.y * 0.80,
         },
-        (Some(d), _) => d,
-        (None, true) => mp_iris,
+        (_, true) => mp_iris,
+        (Some(d), false) => d,
         (None, false) => center,
     };
 

@@ -224,10 +224,7 @@ impl RvmMattingEngine {
         Ok((RVM_W as u32, RVM_H as u32, mask_u8))
     }
 
-    /// Dual-Engine Neural Consensus Fusion:
-    /// Combines Apple Neural Engine Person Segmentation (zero chair/bookcase/desk leaks, crisp fast hands)
-    /// with RVM ResNet50 (recurrent zero-flicker temporal memory + fine wispy curly hair detail).
-    /// Runs in <0.25ms on 512x288 and outperforms BOTH engines individually!
+    /// Dual-Engine Neural Consensus Fusion (Apple ANE Vision Person Segmentation + RVM ResNet50).
     pub fn fuse_with_ane_mask(
         rvm_mask: &[u8],
         rvm_w: u32,
@@ -235,6 +232,24 @@ impl RvmMattingEngine {
         ane_mask: &[u8],
         ane_w: u32,
         ane_h: u32,
+    ) -> (u32, u32, Vec<u8>) {
+        Self::fuse_with_ane_and_depth(rvm_mask, rvm_w, rvm_h, ane_mask, ane_w, ane_h, None)
+    }
+
+    /// Triple-Engine 3D-Aware Consensus Matting Fusion:
+    /// 1. Apple Neural Engine Vision Person Segmentation (zero-lag semantic person lock)
+    /// 2. RVM ResNet50 Recurrent Matting (silky curly hair strands + temporal stability)
+    /// 3. Apple CoreML Depth Anything V2 3D Z-Prior (physically rejects distant wall posters, dark
+    ///    chair headrests behind curly hair, and distant background clutter while preserving hands & hair!)
+    #[allow(clippy::too_many_arguments)]
+    pub fn fuse_with_ane_and_depth(
+        rvm_mask: &[u8],
+        rvm_w: u32,
+        rvm_h: u32,
+        ane_mask: &[u8],
+        ane_w: u32,
+        ane_h: u32,
+        depth: Option<(&[u16], u32, u32, f32)>,
     ) -> (u32, u32, Vec<u8>) {
         let w = rvm_w as usize;
         let h = rvm_h as usize;
@@ -312,35 +327,86 @@ impl RvmMattingEngine {
             }
         }
 
-        // 3. Consensus per-pixel fusion
-        let mut out = vec![0u8; n];
-        for i in 0..n {
-            if dil[i] == 0 {
-                out[i] = 0;
-                continue;
-            }
-            let v = ane_res[i];
-            let r = rvm_mask[i] as f32 * (1.0 / 255.0);
-
-            let fused = if v >= 0.94 && r >= 0.65 {
-                // Solid person core (zero dim-room shirt holes)
-                1.0
-            } else if v >= 0.86 && r < 0.65 {
-                // Fast-moving hand/arm where ANE is locked on before RVM's recurrent state catches up
-                0.80 * v + 0.20 * r
-            } else if v < 0.04 {
-                // Inside 6px hair-strand fringe just outside ANE's silhouette:
-                // Only permit delicate high-confidence hair strands (suppresses chair headrest ghosting!)
-                let hair_only = if r > 0.22 { (r - 0.18) * 0.65 } else { 0.0 };
-                hair_only.clamp(0.0, 0.55)
+        // Optional Depth Anything V2 3D Z-Prior sampling parameters
+        let valid_depth = depth.and_then(|(d_buf, dw, dh, z_focus)| {
+            let dwi = dw as usize;
+            let dhi = dh as usize;
+            if dwi > 1 && dhi > 1 && d_buf.len() >= dwi * dhi && z_focus > 0.12 {
+                Some((
+                    d_buf,
+                    dwi,
+                    dhi,
+                    z_focus,
+                    (dwi - 1) as f32 / (w - 1).max(1) as f32,
+                    (dhi - 1) as f32 / (h - 1).max(1) as f32,
+                ))
             } else {
-                // Silhouette & curly hair boundary: blend ANE's clean semantic edge with RVM ResNet50's
-                // fine strand-level alpha & recurrent temporal smoothness!
-                let w_rvm = 0.45 * (v / 0.35).clamp(0.25, 1.0);
-                (v * (1.0 - w_rvm) + r * w_rvm).clamp(0.0, 1.0)
-            };
+                None
+            }
+        });
 
-            out[i] = (fused * 255.0).round().clamp(0.0, 255.0) as u8;
+        // 3. Triple-Engine 3D Consensus per-pixel fusion
+        let mut out = vec![0u8; n];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let i = row + x;
+                if dil[i] == 0 {
+                    out[i] = 0;
+                    continue;
+                }
+                let v = ane_res[i];
+                let r = rvm_mask[i] as f32 * (1.0 / 255.0);
+
+                // Physical Z-depth behind the subject's focal plane (positive = physically deeper behind user)
+                let behind_z = if let Some((d_buf, dwi, dhi, z_focus, dsx, dsy)) = valid_depth {
+                    let dx = (x as f32 * dsx).min((dwi - 1) as f32);
+                    let dy = (y as f32 * dsy).min((dhi - 1) as f32);
+                    let x0 = dx.floor() as usize;
+                    let y0 = dy.floor() as usize;
+                    let x1 = (x0 + 1).min(dwi - 1);
+                    let y1 = (y0 + 1).min(dhi - 1);
+                    let fx = dx - x0 as f32;
+                    let fy = dy - y0 as f32;
+                    let z00 = d_buf[y0 * dwi + x0] as f32;
+                    let z10 = d_buf[y0 * dwi + x1] as f32;
+                    let z01 = d_buf[y1 * dwi + x0] as f32;
+                    let z11 = d_buf[y1 * dwi + x1] as f32;
+                    let z = ((z00 * (1.0 - fx) + z10 * fx) * (1.0 - fy)
+                        + (z01 * (1.0 - fx) + z11 * fx) * fy)
+                        * (1.0 / 65535.0);
+                    (z_focus - z).max(0.0)
+                } else {
+                    0.0
+                };
+
+                let mut fused = if v >= 0.94 && r >= 0.65 {
+                    // Solid person core (zero dim-room shirt holes)
+                    1.0
+                } else if v >= 0.86 && r < 0.65 {
+                    // Fast-moving hand/arm where ANE is locked on before RVM's recurrent state catches up
+                    0.80 * v + 0.20 * r
+                } else if v < 0.04 {
+                    // Inside 6px hair-strand fringe just outside ANE's silhouette:
+                    // Depth Z-prior ensures dark chair headrests physically behind curly hair NEVER leak!
+                    let z_hair_ok = 1.0 - smoothstep_f32(behind_z, 0.20, 0.34);
+                    let hair_only = if r > 0.22 { (r - 0.18) * 0.65 * z_hair_ok } else { 0.0 };
+                    hair_only.clamp(0.0, 0.55)
+                } else {
+                    // Silhouette & curly hair boundary: blend ANE semantic edge + RVM ResNet50 fine strands
+                    let w_rvm = 0.45 * (v / 0.35).clamp(0.25, 1.0);
+                    (v * (1.0 - w_rvm) + r * w_rvm).clamp(0.0, 1.0)
+                };
+
+                // Deep background Z-rejection: softly strips distant wall posters/chairs/passersby
+                // sitting dramatically behind the user's focal plane (never touches foreground hands!)
+                if valid_depth.is_some() && v < 0.88 && behind_z > 0.28 {
+                    let far_reject = smoothstep_f32(behind_z, 0.28, 0.48) * 0.85;
+                    fused *= 1.0 - far_reject;
+                }
+
+                out[i] = (fused * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
         }
 
         (rvm_w, rvm_h, out)
@@ -538,6 +604,12 @@ impl RvmMattingEngine {
             }
         }
     }
+}
+
+#[inline]
+fn smoothstep_f32(x: f32, edge0: f32, edge1: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn extract_state(val: &ort::value::DynValue) -> Result<RecurrentState, AiError> {

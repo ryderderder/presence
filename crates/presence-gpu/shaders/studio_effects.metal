@@ -34,6 +34,7 @@ kernel void studio_face_sculpt_and_style(
     texture2d<float, access::sample> clean_tex   [[texture(0)]],
     texture2d<float, access::sample> parsing_tex [[texture(1)]],
     texture2d<float, access::write>  styled_tex  [[texture(2)]],
+    texture2d<float, access::sample> depth_tex   [[texture(3)]],
     constant StudioParams& p                     [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -244,52 +245,94 @@ kernel void studio_face_sculpt_and_style(
         c = mix(c, styled_cloth, clamp(cloth_solid * p.wardrobe_intensity, 0.0, 1.0));
     }
 
-    // 8. 3D Studio AI Relighting (Face-Normal Key Light, Under-Eye Fill, RVM Rim Backlight, Eye Catchlights)
+    // 8. True 3D Surface-Normal PBR Studio AI Relighting (Depth Anything V2 ANE Normals + Softbox Key + GGX Sheen + 3D Rim!)
     if (p.relight_enabled != 0u) {
         float key_az = (p.grooming_enabled != 0u && p.ref_look_active != 0u && p.ref_look_strength > 0.15)
             ? mix(p.relight_key_azimuth, p.ref_key_azimuth, p.ref_look_strength * 0.65)
             : p.relight_key_azimuth;
 
-        if (p.face_valid != 0u && fg_alpha > 0.1) {
-            float2 f_rel = (sample_uv - float2(p.face_cx, p.face_cy)) /
-                           float2(max(p.face_rx * 1.45, 0.05), max(p.face_ry * 1.45, 0.06));
-            float r2 = dot(f_rel, f_rel);
-            float face_falloff = exp(-r2 * 0.85) * fg_alpha;
+        float3 L = normalize(float3(key_az * 1.18, -0.36, 0.70));
+        float3 V = float3(0.0, 0.0, 1.0);
+        float3 H = normalize(L + V);
+        float3 key_tint = float3(
+            1.0 + p.relight_key_warmth * 0.20,
+            1.0 + p.relight_key_warmth * 0.05,
+            1.0 - p.relight_key_warmth * 0.22
+        );
 
-            // Analytical 3D facial normal shifted by real head yaw/pitch
-            float nx = clamp(f_rel.x + p.head_yaw * 0.012, -0.95, 0.95);
-            float ny = clamp(f_rel.y - p.head_pitch * 0.012, -0.95, 0.95);
-            float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.08));
-            float3 N = normalize(float3(nx, ny, nz));
+        // Reconstruct true per-pixel 3D surface normal from CoreML Depth Anything V2 across the entire person!
+        float3 N_depth = float3(0.0, 0.0, 1.0);
+        bool use_depth_n = (p.has_depth != 0u && fg_alpha > 0.08);
+        if (use_depth_n) {
+            float2 inv_d = 3.2 / float2(max(float(depth_tex.get_width()), 1.0), max(float(depth_tex.get_height()), 1.0));
+            // Smooth Sobel-like 8-tap depth gradient suppresses fine sensor quantization while resolving nose, cheeks, glasses & hands!
+            float d_tl = depth_tex.sample(s, sample_uv + float2(-inv_d.x, -inv_d.y)).r;
+            float d_t  = depth_tex.sample(s, sample_uv + float2( 0.0,     -inv_d.y)).r;
+            float d_tr = depth_tex.sample(s, sample_uv + float2( inv_d.x, -inv_d.y)).r;
+            float d_l  = depth_tex.sample(s, sample_uv + float2(-inv_d.x,  0.0    )).r;
+            float d_r  = depth_tex.sample(s, sample_uv + float2( inv_d.x,  0.0    )).r;
+            float d_bl = depth_tex.sample(s, sample_uv + float2(-inv_d.x,  inv_d.y)).r;
+            float d_b  = depth_tex.sample(s, sample_uv + float2( 0.0,      inv_d.y)).r;
+            float d_br = depth_tex.sample(s, sample_uv + float2( inv_d.x,  inv_d.y)).r;
 
-            // Movable Virtual Softbox Key Light
-            float3 L = normalize(float3(key_az * 1.15, -0.38, 0.72));
-            float ndotl = max(dot(N, L), 0.0);
-            float wrap_ndotl = clamp((dot(N, L) + 0.45) / 1.45, 0.0, 1.0);
+            float dz_dx = ((d_tr + 2.0 * d_r + d_br) - (d_tl + 2.0 * d_l + d_bl)) * 0.125;
+            float dz_dy = ((d_bl + 2.0 * d_b + d_br) - (d_tl + 2.0 * d_t + d_tr)) * 0.125;
+            // Clamp huge silhouette edge jumps so normals stay physically smooth right up to hair/jaw contours
+            dz_dx = clamp(dz_dx, -0.11, 0.11);
+            dz_dy = clamp(dz_dy, -0.11, 0.11);
+            // Higher disparity = closer to lens (+Z), so surface normal tilts opposite to disparity gradient!
+            N_depth = normalize(float3(-dz_dx * 14.5, -dz_dy * 14.5, 1.0));
+        }
 
-            float3 key_tint = float3(
-                1.0 + p.relight_key_warmth * 0.18,
-                1.0 + p.relight_key_warmth * 0.04,
-                1.0 - p.relight_key_warmth * 0.20
-            );
-            float key_boost = p.relight_key_intensity * face_falloff * (0.12 + 0.36 * wrap_ndotl);
-            // Soft filmic highlight compression keeps forehead/cheek highlights creamy & never blown out!
-            float3 headroom = max(float3(1.0) - c, float3(0.0));
-            float3 soft_shoulder = 0.18 + 0.82 * smoothstep(0.0, 0.48, headroom);
-            float3 key_add = c * (key_boost * key_tint) * soft_shoulder;
-            // Gentle shadow side sculpting adds dimensional 3D studio depth
-            float shadow_side = (1.0 - ndotl) * p.relight_key_intensity * face_falloff * 0.12;
-            c = clamp(c + key_add - c * shadow_side, 0.0, 1.0);
+        if (fg_alpha > 0.08) {
+            float face_falloff = 0.0;
+            float3 N = N_depth;
+
+            if (p.face_valid != 0u) {
+                float2 f_rel = (sample_uv - float2(p.face_cx, p.face_cy)) /
+                               float2(max(p.face_rx * 1.48, 0.05), max(p.face_ry * 1.48, 0.06));
+                float r2 = dot(f_rel, f_rel);
+                face_falloff = exp(-r2 * 0.85) * fg_alpha;
+
+                // Analytical macro head-pose normal fused with real Depth Anything V2 3D nose/cheek/brow normals!
+                float nx = clamp(f_rel.x + p.head_yaw * 0.012, -0.95, 0.95);
+                float ny = clamp(f_rel.y - p.head_pitch * 0.012, -0.95, 0.95);
+                float nz = sqrt(max(1.0 - nx * nx - ny * ny, 0.08));
+                float3 N_ellip = normalize(float3(nx, ny, nz));
+                N = use_depth_n ? normalize(mix(N_ellip, N_depth, 0.76)) : N_ellip;
+            }
+
+            // Full-subject weight: 100% on face + 62% physical 3D relighting across neck, hands, hair & clothes when depth active!
+            float body_w = use_depth_n ? (smoothstep(0.10, 0.65, fg_alpha) * 0.62) : 0.0;
+            float lit_w = max(face_falloff, body_w);
+
+            if (lit_w > 0.01) {
+                float ndotl = max(dot(N, L), 0.0);
+                float wrap_ndotl = clamp((dot(N, L) + 0.42) / 1.42, 0.0, 1.0);
+                float ndoth = max(dot(N, H), 0.0);
+                // Soft physically-based softbox specular sheen on cheekbones, nose bridge & hair strands
+                float spec_w = (skin_sem * 0.85 + hair_sem * 0.65 + 0.15) * (use_depth_n ? 1.0 : 0.45);
+                float spec = pow(ndoth, 18.0) * 0.14 * spec_w * p.relight_key_intensity * lit_w;
+
+                float key_boost = p.relight_key_intensity * lit_w * (0.10 + 0.42 * wrap_ndotl);
+                // Soft filmic highlight compression keeps forehead/cheek highlights creamy & never blown out!
+                float3 headroom = max(float3(1.0) - c, float3(0.0));
+                float3 soft_shoulder = 0.18 + 0.82 * smoothstep(0.0, 0.48, headroom);
+                float3 key_add = (c * key_boost + float3(spec)) * key_tint * soft_shoulder;
+                // Directional 3D shadow sculpting creates cinematic Rembrandt depth on the far cheek & under jaw!
+                float shadow_side = (1.0 - ndotl) * p.relight_key_intensity * lit_w * (use_depth_n ? 0.16 : 0.12);
+                c = clamp(c + key_add - c * shadow_side, 0.0, 1.0);
+            }
 
             // Soft Under-Eye & Shadow Fill Lift
-            if (p.relight_fill_shadows > 0.02) {
+            if (p.relight_fill_shadows > 0.02 && face_falloff > 0.02) {
                 float y_cur = luma(c);
                 float dark_m = pow(1.0 - clamp(y_cur, 0.0, 1.0), 2.2) * face_falloff;
                 c = clamp(c + c * (p.relight_fill_shadows * 0.48 * dark_m), 0.0, 1.0);
             }
 
             // DSLR Softbox Iris Specular Catchlights (makes eyes sparkle on camera!)
-            if (p.relight_catchlights > 0.02) {
+            if (p.face_valid != 0u && p.relight_catchlights > 0.02) {
                 float2 cl_off = float2(key_az * 0.35, -0.35);
                 for (int ei = 0; ei < 2; ei++) {
                     float2 ic = (ei == 0) ? float2(p.iris_r_x, p.iris_r_y) : float2(p.iris_l_x, p.iris_l_y);
@@ -304,13 +347,26 @@ kernel void studio_face_sculpt_and_style(
             }
         }
 
-        // Studio Hair & Shoulder Rim Backlight (uses RVM foreground silhouette edge!)
-        if (p.relight_rim_intensity > 0.02 && p.bg_has_mask != 0u && fg_alpha > 0.05) {
-            float a_in = clean_tex.sample(s, sample_uv + float2(-key_az * inv_src.x * 7.0, inv_src.y * 5.0)).a;
-            float rim_edge = clamp((fg_alpha - a_in) * 1.4, 0.0, 1.0) +
-                             (4.0 * fg_alpha * (1.0 - fg_alpha) * 0.55);
+        // True 3D Continuous Grazing-Fresnel + Hair Silhouette Studio Rim Backlight (ZERO hard banding!)
+        if (p.relight_rim_intensity > 0.02 && (p.bg_has_mask != 0u || p.has_depth != 0u) && fg_alpha > 0.05) {
+            float rim_edge = 0.0;
+            if (p.bg_has_mask != 0u) {
+                float a_in = clean_tex.sample(s, sample_uv + float2(-key_az * inv_src.x * 5.0, inv_src.y * 4.0)).a;
+                rim_edge = clamp((fg_alpha - a_in) * 1.15, 0.0, 1.0) +
+                           (4.0 * fg_alpha * (1.0 - fg_alpha) * 0.45);
+            }
+            if (use_depth_n) {
+                // Silky physical grazing Fresnel rim strictly along curved surfaces facing the kicker light
+                float grazing = pow(clamp(1.0 - N_depth.z, 0.0, 1.0), 2.3);
+                float kicker_side = smoothstep(-0.10, 0.72, -dot(N_depth.xy, L.xy));
+                float fresnel_rim = grazing * kicker_side * fg_alpha * 0.75;
+                rim_edge = clamp(max(rim_edge, fresnel_rim), 0.0, 1.0);
+            }
             float3 rim_col = mix(float3(0.75, 0.86, 1.0), float3(1.0, 0.88, 0.72), clamp(0.5 + p.relight_key_warmth * 0.5, 0.0, 1.0));
-            c = clamp(c + rim_col * (rim_edge * p.relight_rim_intensity * 0.42), 0.0, 1.0);
+            // Headroom shoulder prevents bright hands or light sleeves from clipping to chalky white!
+            float3 r_head = max(float3(1.0) - c, float3(0.0));
+            float3 r_shoulder = 0.15 + 0.85 * smoothstep(0.0, 0.52, r_head);
+            c = clamp(c + rim_col * (rim_edge * p.relight_rim_intensity * 0.34) * r_shoulder, 0.0, 1.0);
         }
     }
 
@@ -898,10 +954,12 @@ inline float3 apply_creative_filter(
     float3 col,
     float fg_alpha,
     float2 out_uv,
+    float2 src_uv,
     float3 n_col,
     float3 s_col,
     float3 w_col,
     float3 e_col,
+    texture2d<float, access::sample> depth_tex,
     constant StudioParams& p)
 {
     if (p.creative_filter == 0u) return col;
@@ -973,7 +1031,7 @@ inline float3 apply_creative_filter(
             col = clamp(col + grad * visor_edge * 0.85, 0.0, 1.0);
         }
     }
-    // 3: Depth-Ordered Neon Aura Halo (floats gracefully above crown of hair with smooth depth wrap!)
+    // 3: True 3D Depth-Ordered Neon Aura Halo (wraps behind hair AND occludes behind raised hands via Depth Anything V2!)
     else if (p.creative_filter == 3u && p.face_valid != 0u) {
         float2 head_top = src_to_out_uv(float2(p.face_cx, p.face_cy - p.face_ry * 1.44), p);
         float2 d = (out_uv - head_top) * float2(aspect, 3.4);
@@ -981,9 +1039,20 @@ inline float3 apply_creative_filter(
         float dist_ring = abs(length(d) - ring_r);
         float core = exp(-dist_ring * 52.0) * 1.35;
         float aura = exp(-dist_ring * 12.0) * 0.42;
-        // Smooth 3D perspective transition (back arc tucked behind hair, front arc cleanly in front — ZERO hard cut!)
         float back_arc = smoothstep(head_top.y + 0.014, head_top.y - 0.014, out_uv.y);
         float depth_vis = mix(1.0, 1.0 - fg_alpha * 0.90, back_arc);
+        if (p.has_depth != 0u) {
+            constexpr sampler ds(filter::linear, address::clamp_to_edge, coord::normalized);
+            float z_px = depth_tex.sample(ds, src_uv).r;
+            float z_face = (p.depth_focus > 0.05)
+                ? p.depth_focus
+                : depth_tex.sample(ds, clamp(float2(p.face_cx, p.face_cy), float2(0.05), float2(0.95))).r;
+            // Halo tilts in 3D: front arc sits slightly closer than forehead, back arc behind crown;
+            // a raised hand closer than z_halo physically occludes even the front arc!
+            float z_halo = z_face + mix(0.05, -0.06, back_arc);
+            float phys_vis = 1.0 - smoothstep(z_halo - 0.025, z_halo + 0.045, z_px) * 0.94;
+            depth_vis = min(depth_vis, phys_vis);
+        }
         float3 halo_col = mix(float3(0.42, 0.52, 1.0), float3(0.24, 0.96, 0.90), 0.5 + 0.5 * sin(float(p.frame_counter) * 0.05));
         col = clamp(col + (float3(0.95, 0.98, 1.0) * core + halo_col * aura) * depth_vis, 0.0, 1.0);
     }
@@ -1003,22 +1072,29 @@ inline float3 apply_creative_filter(
         holo += float3(0.75, 0.35, 1.0) * rim * 1.2;
         col = mix(col, clamp(holo, 0.0, 1.0), fg_alpha * 0.82);
     }
-    // 6: Golden Studio Sparkles (floating warm bokeh stars behind subject!)
+    // 6: True 3D Depth-Layered Golden Studio Sparkles (floating warm bokeh stars in 3D room volume!)
     else if (p.creative_filter == 6u) {
         float bg_vis = 1.0 - fg_alpha * 0.88;
         if (bg_vis > 0.05) {
+            float z_px = 0.0;
+            if (p.has_depth != 0u) {
+                constexpr sampler ds(filter::linear, address::clamp_to_edge, coord::normalized);
+                z_px = depth_tex.sample(ds, src_uv).r;
+            }
             float t = float(p.frame_counter) * 0.022;
             float sparkle = 0.0;
             for (int i = 0; i < 12; i++) {
                 float fi = float(i);
                 float sx = fract(sin(fi * 127.1 + 1.3) * 43758.5453);
                 float sy = fract(sin(fi * 311.7 + 4.7) * 43758.5453 - t * (0.08 + 0.04 * fract(fi * 0.37)));
+                float z_star = 0.16 + 0.38 * fract(fi * 0.6180339);
+                float z_vis = (p.has_depth != 0u) ? (1.0 - smoothstep(z_star - 0.04, z_star + 0.05, z_px)) : 1.0;
                 float2 dd = (out_uv - float2(sx, sy)) * float2(aspect, 1.0);
                 float pulse = 0.45 + 0.55 * sin(t * 2.5 + fi * 1.9);
                 float star = exp(-dot(dd, dd) * 1800.0) + 0.45 * exp(-(abs(dd.x) * 95.0 + abs(dd.y) * 95.0));
-                sparkle += star * pulse;
+                sparkle += star * pulse * z_vis;
             }
-            col = clamp(col + float3(1.0, 0.84, 0.48) * (sparkle * bg_vis * 0.75), 0.0, 1.0);
+            col = clamp(col + float3(1.0, 0.84, 0.48) * (sparkle * bg_vis * 0.78), 0.0, 1.0);
         }
     }
 
@@ -1093,6 +1169,7 @@ kernel void cinema_cas_and_grade(
     texture2d<float, access::sample> avatar_tex      [[texture(7)]],
     texture2d<float, access::sample> pip_tex         [[texture(8)]],
     texture2d<float, access::sample> lower_third_tex [[texture(9)]],
+    texture2d<float, access::sample> depth_tex       [[texture(10)]],
     constant StudioParams& p                         [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -1167,18 +1244,22 @@ kernel void cinema_cas_and_grade(
     float3 bg_color = render_removal_backdrop(out_uv, 0u);
     bool composite_bg = (p.bg_mode != 0u && p.bg_has_mask != 0u) || (p.avatar_mode != 0u);
 
+    // Compute source-space UV matching gimbal + mirror (reused for 3D depth bokeh & AR occlusion)
+    float2 src_uv_g = out_uv;
+    if (p.mirror_camera != 0u) src_uv_g.x = 1.0 - src_uv_g.x;
+    {
+        float aspect_g = float(p.src_w) / max(float(p.src_h), 1.0);
+        float inv_zoom_g = 1.0 / max(p.gimbal_zoom, 1.0);
+        float dx_g = (src_uv_g.x - 0.5) * inv_zoom_g;
+        float dy_g = (src_uv_g.y - 0.5) * inv_zoom_g;
+        float rx_g = (dx_g * aspect_g * p.gimbal_roll_cos - dy_g * p.gimbal_roll_sin) / aspect_g;
+        float ry_g =  dx_g * aspect_g * p.gimbal_roll_sin + dy_g * p.gimbal_roll_cos;
+        src_uv_g = clamp(float2(p.gimbal_cx + rx_g, p.gimbal_cy + ry_g), float2(0.0), float2(1.0));
+    }
+
     if (composite_bg) {
         if (p.bg_mode == 1u && p.bg_has_mask != 0u) {
-            float2 b_uv = out_uv;
-            if (p.mirror_camera != 0u) b_uv.x = 1.0 - b_uv.x;
-            float aspect = float(p.src_w) / max(float(p.src_h), 1.0);
-            float inv_zoom = 1.0 / max(p.gimbal_zoom, 1.0);
-            float dx_n = (b_uv.x - 0.5) * inv_zoom;
-            float dy_n = (b_uv.y - 0.5) * inv_zoom;
-            float rx = (dx_n * aspect * p.gimbal_roll_cos - dy_n * p.gimbal_roll_sin) / aspect;
-            float ry =  dx_n * aspect * p.gimbal_roll_sin + dy_n * p.gimbal_roll_cos;
-            float2 src_uv = clamp(float2(p.gimbal_cx + rx, p.gimbal_cy + ry), float2(0.0), float2(1.0));
-            bg_color = bokeh_tex.sample(lin_s, src_uv).rgb;
+            bg_color = bokeh_tex.sample(lin_s, src_uv_g).rgb;
         } else if (p.bg_mode == 2u) {
             bg_color = render_removal_backdrop(out_uv, p.bg_removal_style);
         } else if (p.bg_mode == 3u) {
@@ -1207,9 +1288,9 @@ kernel void cinema_cas_and_grade(
         }
     }
 
-    // 3B. 478-pt 3D Tracked Creative Filters (Glasses, Cyber Visor, Neon Halo, Anime Ink, Hologram, Sparkle)
+    // 3B. 478-pt 3D Tracked Creative Filters (Glasses, Cyber Visor, 3D-Occluded Neon Halo, Anime Ink, Hologram, 3D Sparkles)
     if (p.creative_filter != 0u && !is_chroma_green) {
-        c = apply_creative_filter(c, fg_alpha, out_uv, n, s_px, w_px, e_px, p);
+        c = apply_creative_filter(c, fg_alpha, out_uv, src_uv_g, n, s_px, w_px, e_px, depth_tex, p);
     }
 
     // 4. 32-Bit Linear Filmic Color Grading Pipeline

@@ -18,7 +18,7 @@ impl PresenceApp {
             "Studio Lighting (AI)",
             if on {
                 format!(
-                    "Key {:.0}% · Rim {:.0}%",
+                    "3D Depth PBR · Key {:.0}% · Rim {:.0}%",
                     cfg.relight_key_intensity * 100.0,
                     cfg.relight_rim_intensity * 100.0
                 )

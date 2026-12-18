@@ -3,6 +3,7 @@ use image::{RgbaImage, imageops::FilterType};
 use presence_ai::{
     BoundingBox, FaceTrackingResult, ReferenceLookStats, StudioProcessor,
 };
+use presence_capture::{segment_person_ane, DepthAnythingEngine};
 use presence_gpu::{MetalStudioEngine, MetalStudioParams};
 use presence_pipeline::{
     AvatarMode, BackgroundMode, BackgroundRemovalStyle, CreativeFilter,
@@ -60,22 +61,25 @@ fn visual_qa_full_render_suite() {
     }
 
     let mut proc = StudioProcessor::new();
+    let mut depth_eng = DepthAnythingEngine::load_default();
     let mut gpu = MetalStudioEngine::new().expect("Metal GPU init");
     gpu.upload_background_media(&bg_bgra, bg_w, bg_h);
     gpu.set_lower_third("Alex Rivera", "Presence 4K Studio");
 
-    // Approximate face bounding box (matching Apple Vision detection on this portrait: center-top head)
+    let parse_f32 = |k: &str, default: f32| -> f32 {
+        std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+    };
     let face = FaceTrackingResult {
         face_detected: true,
         face_bounds: BoundingBox {
-            x: 0.40,
-            y: 0.14,
-            width: 0.21,
-            height: 0.46,
+            x: parse_f32("PRESENCE_QA_FX", 0.40),
+            y: parse_f32("PRESENCE_QA_FY", 0.14),
+            width: parse_f32("PRESENCE_QA_FW", 0.21),
+            height: parse_f32("PRESENCE_QA_FH", 0.46),
         },
-        yaw_deg: 0.0,
-        pitch_deg: -6.0,
-        roll_deg: 0.0,
+        yaw_deg: parse_f32("PRESENCE_QA_YAW", 0.0),
+        pitch_deg: parse_f32("PRESENCE_QA_PITCH", -6.0),
+        roll_deg: parse_f32("PRESENCE_QA_ROLL", 0.0),
         ..Default::default()
     };
 
@@ -86,31 +90,52 @@ fn visual_qa_full_render_suite() {
         captured_at: Instant::now(),
     };
 
-    // Run 6 warmup iterations so RVM recurrent memory & eye fade converge cleanly to 1.0!
+    // Run warmup iterations so RVM recurrent memory, Depth Anything V2 EMA & Gaze360 filters converge cleanly!
     let mut ai_cfg = StudioConfig::default();
     ai_cfg.eye_contact_enabled = true;
-    ai_cfg.eye_contact_strength = 1.15;
-    ai_cfg.eye_vertical_lift = 0.20;
+    ai_cfg.eye_contact_strength = 1.10;
+    ai_cfg.eye_vertical_lift = 0.16;
     ai_cfg.bg_mode = BackgroundMode::Blur;
+    ai_cfg.relight_enabled = true;
     ai_cfg.hair_style = HairColorPreset::AuburnCopper; // triggers BiSeNet 19-class parsing
 
-    let mut ai_out = proc.process_camera_stage(&frame, &face, &ai_cfg);
-    for _ in 0..8 {
-        ai_out = proc.process_camera_stage(&frame, &face, &ai_cfg);
+    let (mut ai_out, ()) = proc.process_camera_stage_frontier(
+        &frame,
+        &face,
+        &ai_cfg,
+        |_| {},
+        || segment_person_ane(&frame.data, w, h, false),
+        || depth_eng.as_mut().and_then(|d| d.estimate_depth(&frame.data, w, h)),
+    );
+    for _ in 0..7 {
+        let (o, ()) = proc.process_camera_stage_frontier(
+            &frame,
+            &face,
+            &ai_cfg,
+            |_| {},
+            || segment_person_ane(&frame.data, w, h, false),
+            || depth_eng.as_mut().and_then(|d| d.estimate_depth(&frame.data, w, h)),
+        );
+        ai_out = o;
     }
 
     let fg = ai_out.face_geom;
     println!(
-        "Detected 478-pt FaceGeom: valid={} center=({:.3},{:.3}) r=({:.3},{:.3}) irisR=({:.3},{:.3}) irisL=({:.3},{:.3}) chin=({:.3},{:.3}) mouth_open={:.3}",
-        fg.valid, fg.face_cx, fg.face_cy, fg.face_rx, fg.face_ry,
-        fg.iris_r_x, fg.iris_r_y, fg.iris_l_x, fg.iris_l_y, fg.chin_x, fg.chin_y, fg.mouth_open
+        "Frontier 5-Way AI: wall={:.2}ms (gaze={:.2}ms, rvm={:.2}ms, depth={:.2}ms, bisenet={:.2}ms) | depth_focus={:.3}",
+        ai_out.telemetry.ai_wall_ms, ai_out.telemetry.gaze_ms, ai_out.telemetry.seg_ms,
+        ai_out.telemetry.depth_ms, ai_out.telemetry.parse_ms, ai_out.depth_focus
     );
     println!(
-        "Eye Contact active_gaze_ang={:?}, eye_offset={:?}",
-        ai_out.telemetry.active_gaze_ang, ai_out.telemetry.last_eye_offset_norm
+        "Detected 478-pt FaceGeom: valid={} center=({:.3},{:.3}) r=({:.3},{:.3}) irisR=({:.3},{:.3}) irisL=({:.3},{:.3})",
+        fg.valid, fg.face_cx, fg.face_cy, fg.face_rx, fg.face_ry,
+        fg.iris_r_x, fg.iris_r_y, fg.iris_l_x, fg.iris_l_y
+    );
+    println!(
+        "Gaze360 3D={:?}, active_gaze_ang={:?}, eye_offset={:?}",
+        ai_out.telemetry.gaze3d_deg, ai_out.telemetry.active_gaze_ang, ai_out.telemetry.last_eye_offset_norm
     );
 
-    // Save debug masks (RVM matte + BiSeNet RGB semantic masks)
+    // Save debug masks (Triple-Engine 3D Matte + Depth Anything V2 + BiSeNet RGB)
     if let Some((mw, mh, ref m)) = ai_out.rvm_mask {
         let mut vis = vec![0u8; (mw * mh * 4) as usize];
         for (i, &a) in m.iter().enumerate() {
@@ -121,6 +146,18 @@ fn visual_qa_full_render_suite() {
         }
         save_bgra_png(&out_dir.join("00_debug_rvm_matte.png"), mw, mh, &vis);
         gpu.push_person_mask(m, mw, mh);
+    }
+    if let Some((dw, dh, ref dm)) = ai_out.depth_map {
+        let mut vis = vec![0u8; (dw * dh * 4) as usize];
+        for (i, &d) in dm.iter().enumerate() {
+            let v = (d >> 8) as u8;
+            vis[i * 4] = v;
+            vis[i * 4 + 1] = v;
+            vis[i * 4 + 2] = v;
+            vis[i * 4 + 3] = 255;
+        }
+        save_bgra_png(&out_dir.join("00_debug_depth_anything_v2.png"), dw, dh, &vis);
+        gpu.push_depth_map(dm, dw, dh);
     }
     if let Some(ref fm) = ai_out.face_masks {
         let mut vis = fm.rgba.clone();
@@ -139,12 +176,14 @@ fn visual_qa_full_render_suite() {
     let hud_out = proc.process_camera_stage(&frame, &face, &hud_cfg);
     save_bgra_png(&out_dir.join("01_eye_contact_hud.png"), w, h, &hud_out.eye_bgra);
 
-    // Side-by-side 2x crop around the eyes: LEFT = Raw, RIGHT = DeepWarp Eye Contact!
+    // Side-by-side 2x crop around the eyes: LEFT = Raw, RIGHT = Gaze360 + 1080p Optical Eye Contact!
     {
-        let x0 = 700usize;
-        let y0 = 260usize;
+        let mid_x = (((fg.iris_r_x + fg.iris_l_x) * 0.5).clamp(0.2, 0.8) * w as f32) as usize;
+        let mid_y = (((fg.iris_r_y + fg.iris_l_y) * 0.5).clamp(0.15, 0.8) * h as f32) as usize;
         let cw = 520usize;
         let ch = 220usize;
+        let x0 = mid_x.saturating_sub(cw / 2).min(w as usize - cw);
+        let y0 = mid_y.saturating_sub(ch / 2).min(h as usize - ch);
         let mut cmp = vec![0u8; (cw * 2) * ch * 4];
         for y in 0..ch {
             for x in 0..cw {
@@ -155,7 +194,7 @@ fn visual_qa_full_render_suite() {
                 cmp[di_r..di_r + 4].copy_from_slice(&ai_out.eye_bgra[si..si + 4]);
             }
         }
-        save_bgra_png(&out_dir.join("01_eyes_closeup_raw_vs_deepwarp.png"), (cw * 2) as u32, ch as u32, &cmp);
+        save_bgra_png(&out_dir.join("01_eyes_closeup_raw_vs_gaze360.png"), (cw * 2) as u32, ch as u32, &cmp);
     }
 
     gpu.push_source_frame(&ai_out.eye_bgra, None, &raw_bgra, w, h, false);
@@ -204,6 +243,7 @@ fn visual_qa_full_render_suite() {
             head_yaw: fg.yaw_deg,
             head_pitch: fg.pitch_deg,
             head_roll: fg.roll_deg,
+            depth_focus: ai_out.depth_focus,
             ..Default::default()
         }
     };
@@ -259,6 +299,29 @@ fn visual_qa_full_render_suite() {
         let (img, ms) = gpu.render_preview(p);
         println!("QA 04 Relight + Reference Look: {ms:.2}ms");
         save_bgra_png(&out_dir.join("04_relight_reference_look.png"), 1280, 720, &img);
+    }
+
+    // 4B. Pure 3D Depth-Normal PBR Relighting Comparison: Strong Warm Left Key vs Cool Right Key!
+    {
+        let mut p_l = base_params();
+        p_l.bg_mode = BackgroundMode::Blur.as_shader_id();
+        p_l.bg_blur_strength = 0.72;
+        p_l.relight_enabled = 1;
+        p_l.relight_key_intensity = 0.85;
+        p_l.relight_key_azimuth = -0.85;
+        p_l.relight_key_warmth = 0.55;
+        p_l.relight_rim_intensity = 0.70;
+        p_l.relight_catchlights = 0.80;
+        let (img_l, _) = gpu.render_preview(p_l);
+
+        let mut p_r = p_l;
+        p_r.relight_key_azimuth = 0.85;
+        p_r.relight_key_warmth = -0.35;
+        let (img_r, _) = gpu.render_preview(p_r);
+
+        // Save left-half = Left Key, right-half = Right Key split comparison + full left key!
+        save_bgra_png(&out_dir.join("04b_relight_3d_left_key.png"), 1280, 720, &img_l);
+        save_bgra_png(&out_dir.join("04c_relight_3d_right_key.png"), 1280, 720, &img_r);
     }
 
     // 5. Grooming: Skin Polish + Clean-Shaven + Jaw Sculpt + Resting Smile + Teeth/Eye Brighten
