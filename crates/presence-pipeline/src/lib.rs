@@ -164,6 +164,175 @@ impl BackgroundRemovalStyle {
     }
 }
 
+/// Curated neural hair color / sheen styles (powered by BiSeNet 19-class hair mask).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HairColorPreset {
+    Original,
+    JetBlack,
+    PlatinumBlonde,
+    AuburnCopper,
+    SilverFox,
+    ElectricIndigo,
+    RoseGold,
+}
+
+impl HairColorPreset {
+    pub fn as_shader_id(&self) -> u32 {
+        match self {
+            Self::Original => 0,
+            Self::JetBlack => 1,
+            Self::PlatinumBlonde => 2,
+            Self::AuburnCopper => 3,
+            Self::SilverFox => 4,
+            Self::ElectricIndigo => 5,
+            Self::RoseGold => 6,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Original => "Natural",
+            Self::JetBlack => "Jet Black",
+            Self::PlatinumBlonde => "Platinum",
+            Self::AuburnCopper => "Auburn",
+            Self::SilverFox => "Silver",
+            Self::ElectricIndigo => "Indigo",
+            Self::RoseGold => "Rose Gold",
+        }
+    }
+}
+
+/// Curated virtual wardrobe studio outfit transforms (powered by BiSeNet cloth class).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WardrobePreset {
+    Original,
+    CharcoalSuit,
+    MidnightNavy,
+    CrispWhite,
+    MatteBlack,
+    OliveStudio,
+}
+
+impl WardrobePreset {
+    pub fn as_shader_id(&self) -> u32 {
+        match self {
+            Self::Original => 0,
+            Self::CharcoalSuit => 1,
+            Self::MidnightNavy => 2,
+            Self::CrispWhite => 3,
+            Self::MatteBlack => 4,
+            Self::OliveStudio => 5,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::CharcoalSuit => "Charcoal",
+            Self::MidnightNavy => "Navy",
+            Self::CrispWhite => "White",
+            Self::MatteBlack => "Black",
+            Self::OliveStudio => "Olive",
+        }
+    }
+}
+
+/// Real-time 478-pt 3D tracked creative & Snapchat-style studio filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CreativeFilter {
+    None,
+    StudioGlasses,
+    CyberVisor,
+    NeonHalo,
+    AnimeInk,
+    Hologram,
+    GoldenSparkle,
+}
+
+impl CreativeFilter {
+    pub fn as_shader_id(&self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::StudioGlasses => 1,
+            Self::CyberVisor => 2,
+            Self::NeonHalo => 3,
+            Self::AnimeInk => 4,
+            Self::Hologram => 5,
+            Self::GoldenSparkle => 6,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::StudioGlasses => "Glasses",
+            Self::CyberVisor => "Visor",
+            Self::NeonHalo => "Neon Halo",
+            Self::AnimeInk => "Anime Ink",
+            Self::Hologram => "Hologram",
+            Self::GoldenSparkle => "Sparkle",
+        }
+    }
+}
+
+/// Real-time 60 FPS VTuber 3D Avatar mode driven by 478-pt gaze, blink, mouth & head pose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AvatarMode {
+    Off,
+    AnimeCel,
+    StudioSculpt,
+    CyberDroid,
+    CustomVrm,
+}
+
+impl AvatarMode {
+    pub fn as_shader_id(&self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::AnimeCel => 1,
+            Self::StudioSculpt => 2,
+            Self::CyberDroid => 3,
+            Self::CustomVrm => 4,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::AnimeCel => "Anime VTuber",
+            Self::StudioSculpt => "3D Sculpt",
+            Self::CyberDroid => "Cyber Bot",
+            Self::CustomVrm => "Custom VRM",
+        }
+    }
+}
+
+/// Corner position for simultaneous secondary camera Picture-in-Picture (PiP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PipCorner {
+    BottomRight,
+    BottomLeft,
+    TopRight,
+}
+
+impl PipCorner {
+    pub fn as_shader_id(&self) -> u32 {
+        match self {
+            Self::BottomRight => 0,
+            Self::BottomLeft => 1,
+            Self::TopRight => 2,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::BottomRight => "Bottom R",
+            Self::BottomLeft => "Bottom L",
+            Self::TopRight => "Top R",
+        }
+    }
+}
+
 /// Active camera, background, 4K super-resolution, frame gen, color grading & AI settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -223,12 +392,79 @@ pub struct StudioConfig {
     pub lock_hw_exposure: bool,
     pub lock_hw_white_balance: bool,
 
+    // Studio AI Relighting (3D Face-Normal Key Light, Hair Rim Backlight, Eye Catchlights)
+    pub relight_enabled: bool,
+    pub relight_key_intensity: f32,
+    pub relight_key_azimuth: f32,
+    pub relight_key_warmth: f32,
+    pub relight_rim_intensity: f32,
+    pub relight_catchlights: f32,
+    pub relight_fill_shadows: f32,
+
+    // Grooming, Retouching, Expression Assist & Reference-Photo Look Transfer
+    pub grooming_enabled: bool,
+    pub skin_smooth: f32,
+    pub jaw_sculpt: f32,
+    pub clean_shaven: f32,
+    pub smile_assist: f32,
+    pub teeth_eye_brighten: f32,
+    pub reference_photo_path: Option<String>,
+    pub reference_look_strength: f32,
+
+    // Hair Color, Virtual Wardrobe & 3D Tracked Creative Filters
+    pub hair_style: HairColorPreset,
+    pub hair_intensity: f32,
+    pub wardrobe_style: WardrobePreset,
+    pub wardrobe_intensity: f32,
+    pub creative_filter: CreativeFilter,
+
+    // VTuber 3D Avatar Mode (Built-in + Custom .VRM/.GLB)
+    pub avatar_mode: AvatarMode,
+    pub custom_vrm_path: Option<String>,
+
+    // Creator Tools: Broadcast Lower-Third, Dual-Cam PiP, Teleprompter
+    pub lower_third_enabled: bool,
+    pub lower_third_name: String,
+    pub lower_third_title: String,
+    pub pip_enabled: bool,
+    pub pip_corner: PipCorner,
+    pub pip_scale: f32,
+    pub teleprompter_enabled: bool,
+    pub teleprompter_playing: bool,
+    pub teleprompter_speed: f32,
+    pub teleprompter_font_size: f32,
+    pub teleprompter_script: String,
+
     // Broadcast Output & View Helpers
     pub mirror_camera: bool,
     pub show_before_after: bool,
     pub show_tracking_hud: bool,
     pub loupe_4k_mode: bool,
     pub recording_mode_only_allowed: bool,
+}
+
+impl StudioConfig {
+    /// Returns true when any active feature benefits from BiSeNet 19-class semantic parsing
+    /// (hair, clothes, skin, teeth/lips). When false, face parsing skips completely (0ms overhead).
+    pub fn needs_face_parsing(&self) -> bool {
+        self.hair_style != HairColorPreset::Original
+            || self.wardrobe_style != WardrobePreset::Original
+            || (self.grooming_enabled
+                && (self.skin_smooth > 0.02
+                    || self.clean_shaven > 0.02
+                    || self.teeth_eye_brighten > 0.02
+                    || self.reference_look_strength > 0.02))
+    }
+
+    /// Returns true when any active feature uses 478-pt 3D facial geometry & iris telemetry.
+    pub fn needs_face_mesh(&self) -> bool {
+        self.eye_contact_enabled
+            || self.relight_enabled
+            || self.grooming_enabled
+            || self.creative_filter != CreativeFilter::None
+            || self.avatar_mode != AvatarMode::Off
+            || self.show_tracking_hud
+    }
 }
 
 impl Default for StudioConfig {
@@ -277,6 +513,44 @@ impl Default for StudioConfig {
 
             lock_hw_exposure: false,
             lock_hw_white_balance: false,
+
+            relight_enabled: false,
+            relight_key_intensity: 0.45,
+            relight_key_azimuth: 0.35,
+            relight_key_warmth: 0.15,
+            relight_rim_intensity: 0.40,
+            relight_catchlights: 0.55,
+            relight_fill_shadows: 0.30,
+
+            grooming_enabled: false,
+            skin_smooth: 0.35,
+            jaw_sculpt: 0.0,
+            clean_shaven: 0.0,
+            smile_assist: 0.0,
+            teeth_eye_brighten: 0.25,
+            reference_photo_path: None,
+            reference_look_strength: 0.0,
+
+            hair_style: HairColorPreset::Original,
+            hair_intensity: 0.70,
+            wardrobe_style: WardrobePreset::Original,
+            wardrobe_intensity: 0.80,
+            creative_filter: CreativeFilter::None,
+
+            avatar_mode: AvatarMode::Off,
+            custom_vrm_path: None,
+
+            lower_third_enabled: false,
+            lower_third_name: "Presence Studio".to_string(),
+            lower_third_title: "Live 4K · 60 FPS".to_string(),
+            pip_enabled: false,
+            pip_corner: PipCorner::BottomRight,
+            pip_scale: 0.26,
+            teleprompter_enabled: false,
+            teleprompter_playing: false,
+            teleprompter_speed: 0.35,
+            teleprompter_font_size: 18.0,
+            teleprompter_script: "Welcome everyone! Thanks for joining today. Notice how Eye Contact keeps my eyes naturally locked on the camera lens while I read these notes right below the top bezel.\n\nPress Play to start smooth auto-scrolling, adjust the speed slider, or click any line to jump straight to your next talking point.".to_string(),
 
             mirror_camera: false,
             show_before_after: false,

@@ -60,6 +60,80 @@ struct StudioParams {
     uint  bg_has_media;       // 1 if replacement image/gif/video texture is uploaded
     uint  bg_media_w;         // width of replacement media texture (for aspect-fill cover crop)
     uint  bg_media_h;         // height of replacement media texture
+
+    // 478-pt Normalized Face Geometry (0..1 source frame coordinates)
+    uint  face_valid;
+    float face_rx;
+    float face_ry;
+    float nose_x;
+    float nose_y;
+    float chin_x;
+    float chin_y;
+    float mouth_l_x;
+    float mouth_l_y;
+    float mouth_r_x;
+    float mouth_r_y;
+    float mouth_open;
+    float iris_r_x;
+    float iris_r_y;
+    float iris_r_rad;
+    float iris_l_x;
+    float iris_l_y;
+    float iris_l_rad;
+    float eye_r_open;
+    float eye_l_open;
+    float gaze_x;
+    float gaze_y;
+    float brow_lift;
+    float head_yaw;
+    float head_pitch;
+    float head_roll;
+
+    // 3D Studio AI Relighting
+    uint  relight_enabled;
+    float relight_key_intensity;
+    float relight_key_azimuth;
+    float relight_key_warmth;
+    float relight_rim_intensity;
+    float relight_catchlights;
+    float relight_fill_shadows;
+
+    // Grooming, Expression Assist & Reference-Photo Look Transfer
+    uint  grooming_enabled;
+    float skin_smooth;
+    float jaw_sculpt;
+    float clean_shaven;
+    float smile_assist;
+    float teeth_eye_brighten;
+    uint  ref_look_active;
+    float ref_look_strength;
+    float ref_skin_r;
+    float ref_skin_g;
+    float ref_skin_b;
+    float ref_target_luma;
+    float ref_key_azimuth;
+    float ref_warmth_bias;
+    float ref_sat_scale;
+
+    // BiSeNet 19-Class Hair Color, Virtual Wardrobe & 3D Tracked Creative Filters
+    uint  has_face_parsing;
+    uint  hair_style;
+    float hair_intensity;
+    uint  wardrobe_style;
+    float wardrobe_intensity;
+    uint  creative_filter;
+
+    // Live 60 FPS VTuber 3D Avatar, Dual-Cam PiP & Retina Lower-Third Overlay
+    uint  avatar_mode;
+    uint  has_custom_vrm;
+    uint  pip_enabled;
+    uint  pip_has_frame;
+    uint  pip_corner;
+    float pip_scale;
+    uint  pip_w;
+    uint  pip_h;
+    uint  lower_third_enabled;
+    uint  has_lower_third;
 };
 
 struct FlowParams {
@@ -788,225 +862,4 @@ inline float3 render_removal_backdrop(float2 uv, uint style) {
     float g = clamp(1.0 - dot(d, d) * 1.15, 0.35, 1.0);
     return float3(0.11, 0.12, 0.16) * g + float3(0.025, 0.028, 0.04);
 }
-
-kernel void cinema_cas_and_grade(
-    texture2d<float, access::read>   up_tex     [[texture(0)]],
-    texture2d<float, access::sample> raw_tex    [[texture(1)]],
-    texture3d<float, access::sample> lut_tex    [[texture(2)]],
-    texture2d<float, access::sample> bokeh_tex  [[texture(3)]],
-    texture2d<float, access::sample> media_tex  [[texture(4)]],
-    texture2d<float, access::write>  out_tex    [[texture(5)]],
-    texture2d<float, access::sample> gimbal_tex [[texture(6)]],
-    constant StudioParams& p                    [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    if (gid.x >= p.out_w || gid.y >= p.out_h) return;
-
-    float2 out_uv = (float2(gid) + 0.5) / float2(p.out_w, p.out_h);
-
-    // Split Screen: left half renders pure unprocessed camera (with matching mirror)
-    uint split_x = p.out_w / 2;
-    if (p.show_before_after != 0) {
-        if (abs(int(gid.x) - int(split_x)) <= int(max(1u, p.out_w / 960u))) {
-            out_tex.write(float4(0.345, 0.396, 0.949, 1.0), gid);
-            return;
-        }
-        if (gid.x < split_x) {
-            constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
-            float2 uv = out_uv;
-            if (p.mirror_camera != 0) uv.x = 1.0 - uv.x;
-            float3 raw_c = raw_tex.sample(s, uv).rgb;
-            out_tex.write(float4(raw_c, 1.0), gid);
-            return;
-        }
-    }
-
-    uint mx = p.out_w - 1;
-    uint my = p.out_h - 1;
-    uint xm = gid.x > 0 ? gid.x - 1 : 0;
-    uint xp = gid.x < mx ? gid.x + 1 : mx;
-    uint ym = gid.y > 0 ? gid.y - 1 : 0;
-    uint yp = gid.y < my ? gid.y + 1 : my;
-
-    constexpr sampler matte_s(filter::linear, address::clamp_to_edge, coord::normalized);
-    float3 c = up_tex.read(gid).rgb;
-    float fg_alpha = clamp(gimbal_tex.sample(matte_s, out_uv).a, 0.0, 1.0);
-    float3 n = up_tex.read(uint2(gid.x, ym)).rgb;
-    float3 s_px = up_tex.read(uint2(gid.x, yp)).rgb;
-    float3 w_px = up_tex.read(uint2(xm, gid.y)).rgb;
-    float3 e_px = up_tex.read(uint2(xp, gid.y)).rgb;
-
-    // 1. Skin-Protected FidelityFX CAS (4K optical lens acutance on foreground person)
-    float skin = skin_mask_srgb(c);
-    float eff_sharp = p.upscale_sharpness * (1.0 - 0.65 * p.skin_protection * skin);
-
-    if (eff_sharp > 0.005) {
-        float3 mn = min(c, min(min(n, s_px), min(w_px, e_px)));
-        float3 mx_c = max(c, max(max(n, s_px), max(w_px, e_px)));
-        float3 inv_mx = 1.0 / max(mx_c, float3(1e-4));
-        float3 amp = sqrt(clamp(min(mn, 1.0 - mx_c) * inv_mx, 0.0, 1.0));
-        float peak = -1.0 / mix(8.0, 4.6, clamp(eff_sharp, 0.0, 1.0));
-        float3 wt = amp * peak;
-        c = clamp((c + (n + s_px + w_px + e_px) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
-    }
-
-    // 2. Local Midtone Clarity
-    if (p.clarity > 0.01) {
-        uint x2m = gid.x > 2 ? gid.x - 2 : 0;
-        uint x2p = gid.x + 2 < p.out_w ? gid.x + 2 : mx;
-        uint y2m = gid.y > 2 ? gid.y - 2 : 0;
-        uint y2p = gid.y + 2 < p.out_h ? gid.y + 2 : my;
-        float3 blur = 0.25 * (
-            up_tex.read(uint2(x2m, y2m)).rgb + up_tex.read(uint2(x2p, y2m)).rgb +
-            up_tex.read(uint2(x2m, y2p)).rgb + up_tex.read(uint2(x2p, y2p)).rgb
-        );
-        float y_m = luma(c);
-        float midtone_w = 4.0 * y_m * (1.0 - y_m);
-        float clarity_amt = p.clarity * 0.42 * midtone_w * (1.0 - 0.55 * skin);
-        c = clamp(c + (c - blur) * clarity_amt, 0.0, 1.0);
-    }
-
-    // 3. True 4K Background Compositing (DSLR Bokeh / Clean Removal / Native-4K Multi-Media Replace)
-    //    Chroma Green (bg_mode==2 && bg_removal_style==2) bypasses grading on the green key so OBS keys cleanly!
-    bool is_chroma_green = (p.bg_mode == 2u && p.bg_removal_style == 2u);
-    float3 bg_color = c;
-    bool composite_bg = (p.bg_mode != 0u && p.bg_has_mask != 0u);
-
-    if (composite_bg) {
-        if (p.bg_mode == 1u) {
-            // Sample DSLR circular bokeh background using exact gimbal coordinates
-            constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
-            float2 b_uv = out_uv;
-            if (p.mirror_camera != 0) b_uv.x = 1.0 - b_uv.x;
-            float aspect = float(p.src_w) / max(float(p.src_h), 1.0);
-            float inv_zoom = 1.0 / max(p.gimbal_zoom, 1.0);
-            float dx_n = (b_uv.x - 0.5) * inv_zoom;
-            float dy_n = (b_uv.y - 0.5) * inv_zoom;
-            float rx = (dx_n * aspect * p.gimbal_roll_cos - dy_n * p.gimbal_roll_sin) / aspect;
-            float ry =  dx_n * aspect * p.gimbal_roll_sin + dy_n * p.gimbal_roll_cos;
-            float2 src_uv = clamp(float2(p.gimbal_cx + rx, p.gimbal_cy + ry), float2(0.0), float2(1.0));
-            bg_color = bokeh_tex.sample(s, src_uv).rgb;
-        } else if (p.bg_mode == 2u) {
-            bg_color = render_removal_backdrop(out_uv, p.bg_removal_style);
-        } else if (p.bg_mode == 3u) {
-            if (p.bg_has_media != 0u && p.bg_media_w > 0u && p.bg_media_h > 0u) {
-                bg_color = sample_replacement_media(media_tex, out_uv, p);
-            } else {
-                bg_color = render_removal_backdrop(out_uv, 0u);
-            }
-        }
-
-        // Hollywood Light Wrap: softly wraps replacement background edge light onto silhouette fringe!
-        if (!is_chroma_green && p.bg_light_wrap > 0.01 && fg_alpha > 0.02 && fg_alpha < 0.98) {
-            float edge_band = 4.0 * fg_alpha * (1.0 - fg_alpha); // peaks at silhouette edge
-            float wrap_amt = edge_band * p.bg_light_wrap * 0.35;
-            c = clamp(mix(c, max(c, bg_color * 0.95 + c * 0.25), wrap_amt), 0.0, 1.0);
-        }
-
-        // Composite before color grade for seamless cinematic unity (except Chroma Green key!)
-        if (!is_chroma_green) {
-            c = mix(bg_color, c, fg_alpha);
-        }
-    }
-
-    // 4. 32-Bit Linear Filmic Color Grading Pipeline
-    float3 lin = srgb_to_linear(c);
-    lin *= exp2(p.exposure_ev);
-
-    float3 wb = float3(
-        1.0 + p.temperature * 0.25 + p.tint * 0.08,
-        1.0 - p.tint * 0.14,
-        1.0 - p.temperature * 0.25 + p.tint * 0.08
-    );
-    lin *= max(wb, float3(0.5));
-
-    float y_lin = luma(lin);
-    if (abs(p.shadows) > 0.005) {
-        float sh_mask = pow(1.0 - clamp(y_lin, 0.0, 1.0), 2.4);
-        lin *= (1.0 + p.shadows * 0.85 * sh_mask);
-    }
-    if (abs(p.highlights) > 0.005) {
-        float hi_mask = smoothstep(0.35, 1.0, y_lin);
-        lin *= (1.0 + p.highlights * 0.55 * hi_mask);
-    }
-
-    lin = apply_color_preset(lin, p.color_preset);
-    lin = filmic_highlight_rolloff(lin);
-    float3 graded = linear_to_srgb(lin);
-
-    if (abs(p.contrast) > 0.005) {
-        float pivot = 0.46;
-        float slope = 1.0 + p.contrast * 0.65;
-        graded = clamp((graded - pivot) * slope + pivot, 0.0, 1.0);
-    }
-
-    float y_g = luma(graded);
-    float max_c = max(graded.r, max(graded.g, graded.b));
-    float min_c = min(graded.r, min(graded.g, graded.b));
-    float sat_local = (max_c > 1e-4) ? (max_c - min_c) / max_c : 0.0;
-    float vib_boost = p.vibrance * (1.0 - sat_local) * (1.0 - 0.55 * skin);
-    float total_sat = max(0.0, 1.0 + p.saturation * 0.8 + vib_boost * 0.7);
-    graded = clamp(mix(float3(y_g), graded, total_sat), 0.0, 1.0);
-
-    if (p.has_custom_lut != 0 && p.lut_intensity > 0.005) {
-        constexpr sampler lut_s(filter::linear, address::clamp_to_edge, coord::normalized);
-        float3 lut_c = lut_tex.sample(lut_s, graded).rgb;
-        graded = mix(graded, lut_c, clamp(p.lut_intensity, 0.0, 1.0));
-    }
-
-    if (p.lens_vignette > 0.005 && !is_chroma_green) {
-        float2 nuv = out_uv - 0.5;
-        float r2 = dot(nuv, nuv);
-        float vig = 1.0 - smoothstep(0.18, 0.68, r2) * (p.lens_vignette * 0.42);
-        graded *= vig;
-    }
-
-    if (p.micro_grain > 0.005 && !is_chroma_green) {
-        float g_n = hash_grain(gid, p.frame_counter);
-        float mid_w = 1.0 - abs(2.0 * y_g - 1.0);
-        graded = clamp(graded + g_n * (p.micro_grain * 0.028 * (0.4 + 0.6 * mid_w)), 0.0, 1.0);
-    }
-
-    // For Chroma Green key mode, composite graded person cleanly onto pure untouched #00B140 green!
-    if (composite_bg && is_chroma_green) {
-        graded = mix(bg_color, graded, fg_alpha);
-    }
-
-    out_tex.write(float4(graded, 1.0), gid);
-}
-
-// ============================================================================
-// KERNEL 6: Supersampled Preview Downsample OR 1:1 Native 4K Pixel-Peep Loupe
-// ============================================================================
-kernel void render_preview_stage(
-    texture2d<float, access::sample> full_tex [[texture(0)]],
-    texture2d<float, access::write>  prev_tex [[texture(1)]],
-    constant StudioParams& p                  [[buffer(0)]],
-    uint2 gid [[thread_position_in_grid]])
-{
-    if (gid.x >= p.preview_w || gid.y >= p.preview_h) return;
-
-    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
-
-    if (p.loupe_4k_mode != 0 && p.out_w > p.preview_w && p.out_h > p.preview_h) {
-        float cx_n = (p.mirror_camera != 0) ? (1.0 - p.face_cx) : p.face_cx;
-        float cy_n = p.face_cy;
-        int center_x = int(clamp(cx_n, 0.15, 0.85) * float(p.out_w));
-        int center_y = int(clamp(cy_n, 0.15, 0.85) * float(p.out_h));
-        int x0 = clamp(center_x - int(p.preview_w / 2), 0, int(p.out_w - p.preview_w));
-        int y0 = clamp(center_y - int(p.preview_h / 2), 0, int(p.out_h - p.preview_h));
-        float2 uv = (float2(x0 + int(gid.x), y0 + int(gid.y)) + 0.5) / float2(p.out_w, p.out_h);
-        prev_tex.write(float4(full_tex.sample(s, uv).rgb, 1.0), gid);
-        return;
-    }
-
-    float2 uv = (float2(gid) + 0.5) / float2(p.preview_w, p.preview_h);
-    float2 off = 0.25 / float2(p.preview_w, p.preview_h);
-    float3 c = 0.25 * (
-        full_tex.sample(s, uv + float2(-off.x, -off.y)).rgb +
-        full_tex.sample(s, uv + float2( off.x, -off.y)).rgb +
-        full_tex.sample(s, uv + float2(-off.x,  off.y)).rgb +
-        full_tex.sample(s, uv + float2( off.x,  off.y)).rgb
-    );
-    prev_tex.write(float4(c, 1.0), gid);
-}
+// (Final composite & preview kernels follow in studio_effects.metal)

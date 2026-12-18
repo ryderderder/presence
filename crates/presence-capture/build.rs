@@ -3,9 +3,13 @@ fn main() {
     {
         println!("cargo:rerun-if-changed=macos/camera_bridge.m");
         println!("cargo:rerun-if-changed=macos/media_bridge.m");
+        println!("cargo:rerun-if-changed=macos/recorder_bridge.m");
+        println!("cargo:rerun-if-changed=macos/menubar_bridge.m");
         cc::Build::new()
             .file("macos/camera_bridge.m")
             .file("macos/media_bridge.m")
+            .file("macos/recorder_bridge.m")
+            .file("macos/menubar_bridge.m")
             .flag("-fobjc-arc")
             .flag("-Wno-deprecated-declarations")
             .compile("presence_camera_bridge");

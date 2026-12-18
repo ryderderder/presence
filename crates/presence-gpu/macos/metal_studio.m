@@ -1,9 +1,12 @@
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
+#include <math.h>
 
 typedef struct {
     uint32_t src_w;
@@ -58,6 +61,75 @@ typedef struct {
     uint32_t bg_has_media;
     uint32_t bg_media_w;
     uint32_t bg_media_h;
+
+    uint32_t face_valid;
+    float face_rx;
+    float face_ry;
+    float nose_x;
+    float nose_y;
+    float chin_x;
+    float chin_y;
+    float mouth_l_x;
+    float mouth_l_y;
+    float mouth_r_x;
+    float mouth_r_y;
+    float mouth_open;
+    float iris_r_x;
+    float iris_r_y;
+    float iris_r_rad;
+    float iris_l_x;
+    float iris_l_y;
+    float iris_l_rad;
+    float eye_r_open;
+    float eye_l_open;
+    float gaze_x;
+    float gaze_y;
+    float brow_lift;
+    float head_yaw;
+    float head_pitch;
+    float head_roll;
+
+    uint32_t relight_enabled;
+    float relight_key_intensity;
+    float relight_key_azimuth;
+    float relight_key_warmth;
+    float relight_rim_intensity;
+    float relight_catchlights;
+    float relight_fill_shadows;
+
+    uint32_t grooming_enabled;
+    float skin_smooth;
+    float jaw_sculpt;
+    float clean_shaven;
+    float smile_assist;
+    float teeth_eye_brighten;
+    uint32_t ref_look_active;
+    float ref_look_strength;
+    float ref_skin_r;
+    float ref_skin_g;
+    float ref_skin_b;
+    float ref_target_luma;
+    float ref_key_azimuth;
+    float ref_warmth_bias;
+    float ref_sat_scale;
+
+    uint32_t has_face_parsing;
+    uint32_t hair_style;
+    float hair_intensity;
+    uint32_t wardrobe_style;
+    float wardrobe_intensity;
+    uint32_t creative_filter;
+
+    uint32_t avatar_mode;
+    uint32_t has_custom_vrm;
+    uint32_t pip_enabled;
+    uint32_t pip_has_frame;
+    uint32_t pip_corner;
+    float pip_scale;
+    uint32_t pip_w;
+    uint32_t pip_h;
+    uint32_t lower_third_enabled;
+    uint32_t has_lower_third;
 } PresenceGpuParams;
 
 typedef struct {
@@ -67,6 +139,17 @@ typedef struct {
     float max_step;
 } PresenceFlowParams;
 
+typedef struct {
+    float yaw_rad;
+    float pitch_rad;
+    float roll_rad;
+    float aspect;
+    float pan_x;
+    float pan_y;
+    float breath;
+    float key_azimuth;
+} PresenceVrmUniforms;
+
 @interface PresenceMetalContext : NSObject
 @property (nonatomic, strong) id<MTLDevice> device;
 @property (nonatomic, strong) id<MTLCommandQueue> queue;
@@ -75,11 +158,21 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoFlowEst;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoFlowSmooth;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoSynthDenoise;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoFaceStyle;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoBokeh;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoVtuber;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoPrepareGimbal;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoUpscaleEasu;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoCasGrade;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoPreview;
+
+// Hardware 3D VRM Rasterizer
+@property (nonatomic, strong) id<MTLRenderPipelineState> vrmRenderPso;
+@property (nonatomic, strong) id<MTLDepthStencilState> vrmDepthState;
+@property (nonatomic, strong) id<MTLBuffer> vrmVertBuf;
+@property (nonatomic, strong) id<MTLBuffer> vrmIdxBuf;
+@property (nonatomic, assign) uint32_t vrmIndexCount;
+@property (nonatomic, assign) BOOL hasCustomVrm;
 
 // Source frame double-buffer, VideoToolbox ML midpoint, & raw plate
 @property (nonatomic, strong) id<MTLTexture> prevTex;
@@ -98,13 +191,32 @@ typedef struct {
 @property (nonatomic, assign) uint32_t maskH;
 @property (nonatomic, assign) BOOL hasMask;
 
-// Multi-media background replacement texture (BGRA8Unorm: PNG/JPG/WebP/GIF/Video)
+// BiSeNet 19-class semantic parsing texture (RGBA8Unorm: R=skin, G=hair, B=clothes, A=teeth/lips)
+@property (nonatomic, strong) id<MTLTexture> parsingTex;
+@property (nonatomic, assign) uint32_t parsingW;
+@property (nonatomic, assign) uint32_t parsingH;
+@property (nonatomic, assign) BOOL hasFaceParsing;
+
+// Multi-media background replacement texture
 @property (nonatomic, strong) id<MTLTexture> bgMediaTex;
 @property (nonatomic, assign) uint32_t bgMediaW;
 @property (nonatomic, assign) uint32_t bgMediaH;
 @property (nonatomic, assign) BOOL hasBgMedia;
 
-// Multi-scale luma & flow pyramids (for temporal sensor denoise + fallback frame gen)
+// Secondary camera PiP & Retina Lower-Third textures
+@property (nonatomic, strong) id<MTLTexture> pipTex;
+@property (nonatomic, assign) uint32_t pipW;
+@property (nonatomic, assign) uint32_t pipH;
+@property (nonatomic, assign) BOOL hasPipFrame;
+
+@property (nonatomic, strong) id<MTLTexture> lowerThirdTex;
+@property (nonatomic, assign) BOOL hasLowerThird;
+
+// VTuber 3D Avatar render target + depth
+@property (nonatomic, strong) id<MTLTexture> avatarTex;
+@property (nonatomic, strong) id<MTLTexture> avatarDepthTex;
+
+// Multi-scale luma & flow pyramids
 @property (nonatomic, strong) id<MTLTexture> prevLuma0;
 @property (nonatomic, strong) id<MTLTexture> prevLuma1;
 @property (nonatomic, strong) id<MTLTexture> prevLuma2;
@@ -118,6 +230,7 @@ typedef struct {
 
 // Intermediate, MetalFX Spatial Scaler, & output textures
 @property (nonatomic, strong) id<MTLTexture> cleanTex;
+@property (nonatomic, strong) id<MTLTexture> styledTex;
 @property (nonatomic, strong) id<MTLTexture> bokehTex;
 @property (nonatomic, strong) id<MTLTexture> gimbalTex;
 @property (nonatomic, strong) id<MTLTexture> upTex;
@@ -125,7 +238,7 @@ typedef struct {
 @property (nonatomic, strong) id<MTLTexture> previewTex;
 @property (nonatomic, strong) id<MTLTexture> lutTex;
 
-// Apple MetalFX Spatial Scaler (1080p -> 2K/4K native super-resolution)
+// Apple MetalFX Spatial Scaler (1080p -> 2K/4K)
 @property (nonatomic, strong) id<MTLFXSpatialScaler> spatialScaler;
 @property (nonatomic, assign) uint32_t scalerInW;
 @property (nonatomic, assign) uint32_t scalerInH;
@@ -195,25 +308,52 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     _psoFlowEst       = make_pso(@"estimate_optical_flow");
     _psoFlowSmooth    = make_pso(@"smooth_optical_flow");
     _psoSynthDenoise  = make_pso(@"synthesize_and_denoise");
+    _psoFaceStyle     = make_pso(@"studio_face_sculpt_and_style");
     _psoBokeh         = make_pso(@"dslr_bokeh_background");
+    _psoVtuber        = make_pso(@"render_vtuber_avatar");
     _psoPrepareGimbal = make_pso(@"prepare_gimbal_frame");
     _psoUpscaleEasu   = make_pso(@"cinema_upscale_easu");
     _psoCasGrade      = make_pso(@"cinema_cas_and_grade");
     _psoPreview       = make_pso(@"render_preview_stage");
 
     if (!_psoLumaHalf || !_psoLumaDown || !_psoFlowEst || !_psoFlowSmooth ||
-        !_psoSynthDenoise || !_psoBokeh || !_psoPrepareGimbal ||
-        !_psoUpscaleEasu || !_psoCasGrade || !_psoPreview) {
+        !_psoSynthDenoise || !_psoFaceStyle || !_psoBokeh || !_psoVtuber ||
+        !_psoPrepareGimbal || !_psoUpscaleEasu || !_psoCasGrade || !_psoPreview) {
         if (errorOut) *errorOut = @"Failed to create one or more Metal compute pipelines";
         return nil;
     }
 
+    // Create 3D VRM hardware rasterizer pipeline
+    id<MTLFunction> vrmVert = [lib newFunctionWithName:@"vrm_vertex_main"];
+    id<MTLFunction> vrmFrag = [lib newFunctionWithName:@"vrm_fragment_main"];
+    if (vrmVert && vrmFrag) {
+        MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+        rpd.vertexFunction = vrmVert;
+        rpd.fragmentFunction = vrmFrag;
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        rpd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        _vrmRenderPso = [_device newRenderPipelineStateWithDescriptor:rpd error:&err];
+
+        MTLDepthStencilDescriptor *dsd = [[MTLDepthStencilDescriptor alloc] init];
+        dsd.depthCompareFunction = MTLCompareFunctionLess;
+        dsd.depthWriteEnabled = YES;
+        _vrmDepthState = [_device newDepthStencilStateWithDescriptor:dsd];
+    }
+
+    // Allocate 960x540 3D VTuber avatar render target + depth buffer
+    _avatarTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, 960, 540,
+                            MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget,
+                            MTLResourceStorageModePrivate);
+    _avatarDepthTex = make_tex2d(_device, MTLPixelFormatDepth32Float, 960, 540,
+                                 MTLTextureUsageRenderTarget,
+                                 MTLResourceStorageModePrivate);
+
     [self createIdentityLut];
-    [self createDefaultMaskAndMedia];
+    [self createDefaultAuxiliaryTextures];
     return self;
 }
 
-- (void)createDefaultMaskAndMedia {
+- (void)createDefaultAuxiliaryTextures {
     _maskPrevTex = make_tex2d(_device, MTLPixelFormatR8Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
     _maskCurrTex = make_tex2d(_device, MTLPixelFormatR8Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
     uint8_t ones[4] = {255, 255, 255, 255};
@@ -221,19 +361,30 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     [_maskCurrTex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:ones bytesPerRow:2];
     _maskW = 2; _maskH = 2; _hasMask = NO;
 
+    uint8_t zeros[16] = {0};
+    _parsingTex = make_tex2d(_device, MTLPixelFormatRGBA8Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
+    [_parsingTex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:zeros bytesPerRow:8];
+    _parsingW = 2; _parsingH = 2; _hasFaceParsing = NO;
+
     _bgMediaTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
     uint8_t dark[16] = {24, 20, 18, 255, 24, 20, 18, 255, 24, 20, 18, 255, 24, 20, 18, 255};
     [_bgMediaTex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:dark bytesPerRow:8];
     _bgMediaW = 2; _bgMediaH = 2; _hasBgMedia = NO;
+
+    _pipTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
+    [_pipTex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:dark bytesPerRow:8];
+    _pipW = 2; _pipH = 2; _hasPipFrame = NO;
+
+    _lowerThirdTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, 2, 2, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
+    [_lowerThirdTex replaceRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0 withBytes:zeros bytesPerRow:8];
+    _hasLowerThird = NO;
 }
 
 - (void)createIdentityLut {
     MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
     d.textureType = MTLTextureType3D;
     d.pixelFormat = MTLPixelFormatRGBA32Float;
-    d.width = 2;
-    d.height = 2;
-    d.depth = 2;
+    d.width = 2; d.height = 2; d.depth = 2;
     d.usage = MTLTextureUsageShaderRead;
     d.resourceOptions = MTLResourceStorageModeShared;
     _lutTex = [_device newTextureWithDescriptor:d];
@@ -250,9 +401,7 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
         }
     }
     [_lutTex replaceRegion:MTLRegionMake3D(0, 0, 0, 2, 2, 2)
-               mipmapLevel:0
-                     slice:0
-                 withBytes:data
+               mipmapLevel:0 slice:0 withBytes:data
                bytesPerRow:2 * 4 * sizeof(float)
              bytesPerImage:2 * 2 * 4 * sizeof(float)];
     _hasCustomLut = NO;
@@ -275,6 +424,7 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     _midTex    = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
     _rawTex    = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, w, h, MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
     _cleanTex  = make_tex2d(_device, MTLPixelFormatRGBA16Float, w, h, rw, MTLResourceStorageModePrivate);
+    _styledTex = make_tex2d(_device, MTLPixelFormatRGBA16Float, w, h, rw, MTLResourceStorageModePrivate);
     _gimbalTex = make_tex2d(_device, MTLPixelFormatRGBA16Float, w, h, fxRW, MTLResourceStorageModePrivate);
 
     uint32_t w0 = MAX(w / 2, 1u), h0 = MAX(h / 2, 1u);
@@ -315,23 +465,17 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     }
 
     _spatialScaler = nil;
-    _scalerInW = inW;
-    _scalerInH = inH;
-    _scalerOutW = outW;
-    _scalerOutH = outH;
+    _scalerInW = inW; _scalerInH = inH;
+    _scalerOutW = outW; _scalerOutH = outH;
     _metalfxActive = NO;
 
     if (@available(macOS 13.0, *)) {
-        if (![MTLFXSpatialScalerDescriptor supportsDevice:_device]) {
-            return;
-        }
+        if (![MTLFXSpatialScalerDescriptor supportsDevice:_device]) return;
         MTLFXSpatialScalerDescriptor *desc = [[MTLFXSpatialScalerDescriptor alloc] init];
         desc.colorTextureFormat = MTLPixelFormatRGBA16Float;
         desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
-        desc.inputWidth = inW;
-        desc.inputHeight = inH;
-        desc.outputWidth = outW;
-        desc.outputHeight = outH;
+        desc.inputWidth = inW; desc.inputHeight = inH;
+        desc.outputWidth = outW; desc.outputHeight = outH;
         desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
 
         id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:_device];
@@ -358,17 +502,89 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     MTLTextureUsage fxRW = rw | MTLTextureUsageRenderTarget;
     if (_outW != ow || _outH != oh || !_outTex) {
-        _outW = ow;
-        _outH = oh;
+        _outW = ow; _outH = oh;
         _upTex  = make_tex2d(_device, MTLPixelFormatRGBA16Float, ow, oh, fxRW, MTLResourceStorageModePrivate);
         _outTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, ow, oh, rw, MTLResourceStorageModeShared);
         _spatialScaler = nil;
     }
     if (_previewW != pw || _previewH != ph || !_previewTex) {
-        _previewW = pw;
-        _previewH = ph;
+        _previewW = pw; _previewH = ph;
         _previewTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, pw, ph, rw, MTLResourceStorageModeShared);
     }
+}
+
+// Renders crisp Retina Broadcast Lower-Third badge using Apple CoreGraphics / CoreText!
+- (void)renderLowerThirdName:(NSString *)name title:(NSString *)title {
+    const uint32_t w = 960;
+    const uint32_t h = 180;
+    NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)w * h * 4];
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef cg = CGBitmapContextCreate(
+        buf.mutableBytes, w, h, 8, (size_t)w * 4, cs,
+        kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(cs);
+    if (!cg) return;
+
+    CGContextClearRect(cg, CGRectMake(0, 0, w, h));
+
+    // Frosted obsidian studio pill background with indigo accent bar
+    CGRect pill = CGRectMake(8, 16, w - 16, h - 32);
+    CGPathRef path = CGPathCreateWithRoundedRect(pill, 22.0, 22.0, NULL);
+    CGContextAddPath(cg, path);
+    CGContextSetRGBFillColor(cg, 0.055, 0.062, 0.095, 0.86);
+    CGContextFillPath(cg);
+
+    CGContextAddPath(cg, path);
+    CGContextSetRGBStrokeColor(cg, 0.36, 0.42, 0.86, 0.55);
+    CGContextSetLineWidth(cg, 2.5);
+    CGContextStrokePath(cg);
+    CGPathRelease(path);
+
+    // Indigo vertical broadcast bar on left edge
+    CGRect bar = CGRectMake(28, 42, 10, h - 84);
+    CGPathRef barPath = CGPathCreateWithRoundedRect(bar, 5.0, 5.0, NULL);
+    CGContextAddPath(cg, barPath);
+    CGContextSetRGBFillColor(cg, 0.37, 0.42, 0.88, 1.0);
+    CGContextFillPath(cg);
+    CGPathRelease(barPath);
+
+    // Draw crisp SF Pro typography via NSGraphicsContext
+    NSGraphicsContext *nsCtx = [NSGraphicsContext graphicsContextWithCGContext:cg flipped:NO];
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext setCurrentContext:nsCtx];
+
+    NSDictionary *nameAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:46 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithRed:0.96 green:0.97 blue:1.0 alpha:1.0],
+    };
+    NSDictionary *titleAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:28 weight:NSFontWeightMedium],
+        NSForegroundColorAttributeName: [NSColor colorWithRed:0.65 green:0.70 blue:0.84 alpha:0.96],
+    };
+    [(name ?: @"Presence Studio") drawAtPoint:NSMakePoint(56, 86) withAttributes:nameAttrs];
+    [(title ?: @"Live 4K · 60 FPS") drawAtPoint:NSMakePoint(56, 42) withAttributes:titleAttrs];
+
+    [NSGraphicsContext restoreGraphicsState];
+    CGContextRelease(cg);
+
+    // Flip vertically so row 0 is top edge for Metal UV
+    NSMutableData *flipped = [NSMutableData dataWithLength:buf.length];
+    const uint8_t *src = (const uint8_t *)buf.bytes;
+    uint8_t *dst = (uint8_t *)flipped.mutableBytes;
+    size_t rowBytes = (size_t)w * 4;
+    for (uint32_t y = 0; y < h; y++) {
+        memcpy(dst + y * rowBytes, src + (h - 1 - y) * rowBytes, rowBytes);
+    }
+
+    if (!_lowerThirdTex || _lowerThirdTex.width != w || _lowerThirdTex.height != h) {
+        _lowerThirdTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, w, h,
+                                    MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
+    }
+    [_lowerThirdTex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                      mipmapLevel:0
+                        withBytes:flipped.bytes
+                      bytesPerRow:rowBytes];
+    _hasLowerThird = YES;
 }
 
 @end
@@ -422,17 +638,13 @@ bool presence_gpu_upload_lut(void *handle, const float *rgba32f, uint32_t size) 
         MTLTextureDescriptor *d = [[MTLTextureDescriptor alloc] init];
         d.textureType = MTLTextureType3D;
         d.pixelFormat = MTLPixelFormatRGBA32Float;
-        d.width = size;
-        d.height = size;
-        d.depth = size;
+        d.width = size; d.height = size; d.depth = size;
         d.usage = MTLTextureUsageShaderRead;
         d.resourceOptions = MTLResourceStorageModeShared;
         id<MTLTexture> tex = [ctx.device newTextureWithDescriptor:d];
         if (!tex) return false;
         [tex replaceRegion:MTLRegionMake3D(0, 0, 0, size, size, size)
-               mipmapLevel:0
-                     slice:0
-                 withBytes:rgba32f
+               mipmapLevel:0 slice:0 withBytes:rgba32f
                bytesPerRow:size * 4 * sizeof(float)
              bytesPerImage:size * size * 4 * sizeof(float)];
         ctx.lutTex = tex;
@@ -469,20 +681,35 @@ void presence_gpu_push_mask(void *handle, const uint8_t *mask_r8, uint32_t w, ui
     }
 }
 
+void presence_gpu_push_face_parsing(void *handle, const uint8_t *rgba8, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        if (!handle || !rgba8 || w == 0 || h == 0) return;
+        PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
+        if (ctx.parsingW != w || ctx.parsingH != h || !ctx.parsingTex) {
+            ctx.parsingW = w;
+            ctx.parsingH = h;
+            ctx.parsingTex = make_tex2d(ctx.device, MTLPixelFormatRGBA8Unorm, w, h,
+                                        MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
+        }
+        [ctx.parsingTex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                          mipmapLevel:0
+                            withBytes:rgba8
+                          bytesPerRow:(NSUInteger)w * 4];
+        ctx.hasFaceParsing = YES;
+    }
+}
+
 void presence_gpu_upload_bg_media(void *handle, const uint8_t *bgra, uint32_t w, uint32_t h) {
     @autoreleasepool {
         if (!handle || !bgra || w == 0 || h == 0) return;
         PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
         if (ctx.bgMediaW != w || ctx.bgMediaH != h || !ctx.bgMediaTex) {
-            ctx.bgMediaW = w;
-            ctx.bgMediaH = h;
+            ctx.bgMediaW = w; ctx.bgMediaH = h;
             ctx.bgMediaTex = make_tex2d(ctx.device, MTLPixelFormatBGRA8Unorm, w, h,
                                         MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
         }
         [ctx.bgMediaTex replaceRegion:MTLRegionMake2D(0, 0, w, h)
-                          mipmapLevel:0
-                            withBytes:bgra
-                          bytesPerRow:(NSUInteger)w * 4];
+                          mipmapLevel:0 withBytes:bgra bytesPerRow:(NSUInteger)w * 4];
         ctx.hasBgMedia = YES;
     }
 }
@@ -492,6 +719,52 @@ void presence_gpu_clear_bg_media(void *handle) {
         if (!handle) return;
         PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
         ctx.hasBgMedia = NO;
+    }
+}
+
+void presence_gpu_push_pip_frame(void *handle, const uint8_t *bgra, uint32_t w, uint32_t h) {
+    @autoreleasepool {
+        if (!handle || !bgra || w == 0 || h == 0) return;
+        PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
+        if (ctx.pipW != w || ctx.pipH != h || !ctx.pipTex) {
+            ctx.pipW = w; ctx.pipH = h;
+            ctx.pipTex = make_tex2d(ctx.device, MTLPixelFormatBGRA8Unorm, w, h,
+                                    MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
+        }
+        [ctx.pipTex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                      mipmapLevel:0 withBytes:bgra bytesPerRow:(NSUInteger)w * 4];
+        ctx.hasPipFrame = YES;
+    }
+}
+
+bool presence_gpu_upload_vrm_mesh(void *handle,
+                                  const float *verts_f32,
+                                  uint32_t vert_count,
+                                  const uint32_t *indices_u32,
+                                  uint32_t index_count) {
+    @autoreleasepool {
+        if (!handle || !verts_f32 || !indices_u32 || vert_count == 0 || index_count == 0) return false;
+        PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
+        size_t vBytes = (size_t)vert_count * 10 * sizeof(float);
+        size_t iBytes = (size_t)index_count * sizeof(uint32_t);
+        id<MTLBuffer> vb = [ctx.device newBufferWithBytes:verts_f32 length:vBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ib = [ctx.device newBufferWithBytes:indices_u32 length:iBytes options:MTLResourceStorageModeShared];
+        if (!vb || !ib) return false;
+        ctx.vrmVertBuf = vb;
+        ctx.vrmIdxBuf = ib;
+        ctx.vrmIndexCount = index_count;
+        ctx.hasCustomVrm = YES;
+        return true;
+    }
+}
+
+void presence_gpu_set_lower_third(void *handle, const char *name, const char *title) {
+    @autoreleasepool {
+        if (!handle) return;
+        PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
+        NSString *nsName = name ? [NSString stringWithUTF8String:name] : @"Presence Studio";
+        NSString *nsTitle = title ? [NSString stringWithUTF8String:title] : @"Live 4K · 60 FPS";
+        [ctx renderLowerThirdName:nsName title:nsTitle];
     }
 }
 
@@ -626,6 +899,12 @@ float presence_gpu_render(void *handle,
         p.bg_has_media = ctx.hasBgMedia ? 1u : 0u;
         p.bg_media_w = ctx.bgMediaW;
         p.bg_media_h = ctx.bgMediaH;
+        p.has_face_parsing = ctx.hasFaceParsing ? 1u : 0u;
+        p.has_custom_vrm = ctx.hasCustomVrm ? 1u : 0u;
+        p.pip_has_frame = ctx.hasPipFrame ? 1u : 0u;
+        p.pip_w = ctx.pipW;
+        p.pip_h = ctx.pipH;
+        p.has_lower_third = ctx.hasLowerThird ? 1u : 0u;
 
         [ctx ensureOutputTexturesOutW:p.out_w outH:p.out_h prevW:p.preview_w prevH:p.preview_h];
         [ctx ensureSpatialScalerInW:p.src_w inH:p.src_h outW:p.out_w outH:p.out_h];
@@ -644,16 +923,77 @@ float presence_gpu_render(void *handle,
         [enc setBytes:&p length:sizeof(p) atIndex:0];
         dispatch_2d(enc, ctx.psoSynthDenoise, p.src_w, p.src_h);
 
-        // Pass 1B: DSLR Optical Circular Bokeh Blur (only runs when bg_mode == 1)
-        if (p.bg_mode == 1u && p.bg_has_mask != 0u) {
+        // Pass 1A: 3D Relighting + Grooming/Sculpt + Reference Look + BiSeNet Hair/Wardrobe
+        BOOL needsFaceStyle = (p.relight_enabled != 0u || p.grooming_enabled != 0u ||
+                               p.hair_style != 0u || p.wardrobe_style != 0u);
+        id<MTLTexture> activeCleanTex = ctx.cleanTex;
+        if (needsFaceStyle && p.avatar_mode == 0u) {
             [enc setTexture:ctx.cleanTex atIndex:0];
+            [enc setTexture:ctx.parsingTex atIndex:1];
+            [enc setTexture:ctx.styledTex atIndex:2];
+            [enc setBytes:&p length:sizeof(p) atIndex:0];
+            dispatch_2d(enc, ctx.psoFaceStyle, p.src_w, p.src_h);
+            activeCleanTex = ctx.styledTex;
+        }
+
+        // Pass 1B: DSLR Optical Circular Bokeh Blur
+        if (p.bg_mode == 1u && p.bg_has_mask != 0u) {
+            [enc setTexture:activeCleanTex atIndex:0];
             [enc setTexture:ctx.bokehTex atIndex:1];
             [enc setBytes:&p length:sizeof(p) atIndex:0];
             dispatch_2d(enc, ctx.psoBokeh, (uint32_t)ctx.bokehTex.width, (uint32_t)ctx.bokehTex.height);
         }
 
+        // Pass 1C: Live 60 FPS VTuber 3D Avatar (SDF Raymarched Styles 1..3 OR Hardware Custom VRM Rasterizer)
+        if (p.avatar_mode != 0u) {
+            if (p.avatar_mode == 4u && ctx.hasCustomVrm && ctx.vrmRenderPso && ctx.vrmVertBuf && ctx.vrmIdxBuf) {
+                [enc endEncoding];
+                MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                rpd.colorAttachments[0].texture = ctx.avatarTex;
+                rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+                rpd.depthAttachment.texture = ctx.avatarDepthTex;
+                rpd.depthAttachment.loadAction = MTLLoadActionClear;
+                rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+                rpd.depthAttachment.clearDepth = 1.0;
+
+                id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:rpd];
+                [renc setRenderPipelineState:ctx.vrmRenderPso];
+                [renc setDepthStencilState:ctx.vrmDepthState];
+                [renc setVertexBuffer:ctx.vrmVertBuf offset:0 atIndex:0];
+
+                float mirrorSign = (p.mirror_camera != 0u) ? -1.0f : 1.0f;
+                PresenceVrmUniforms vu;
+                vu.yaw_rad = fminf(fmaxf(p.head_yaw, -40.0f), 40.0f) * 0.0174533f * mirrorSign;
+                vu.pitch_rad = fminf(fmaxf(p.head_pitch, -28.0f), 28.0f) * 0.0174533f;
+                vu.roll_rad = fminf(fmaxf(p.head_roll, -30.0f), 30.0f) * 0.0174533f * mirrorSign;
+                vu.aspect = (float)ctx.avatarTex.width / (float)MAX(ctx.avatarTex.height, 1u);
+                vu.pan_x = (p.face_valid != 0u) ? (((p.mirror_camera != 0u ? (1.0f - p.face_cx) : p.face_cx) - 0.5f) * 0.65f) : 0.0f;
+                vu.pan_y = (p.face_valid != 0u) ? ((0.45f - p.face_cy) * 0.45f) : 0.0f;
+                vu.breath = sinf((float)p.frame_counter * 0.045f) * 0.018f;
+                vu.key_azimuth = p.relight_key_azimuth;
+
+                [renc setVertexBytes:&vu length:sizeof(vu) atIndex:1];
+                [renc setFragmentBytes:&vu length:sizeof(vu) atIndex:1];
+                [renc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                 indexCount:ctx.vrmIndexCount
+                                  indexType:MTLIndexTypeUInt32
+                                indexBuffer:ctx.vrmIdxBuf
+                          indexBufferOffset:0];
+                [renc endEncoding];
+                enc = [cb computeCommandEncoder];
+            } else {
+                PresenceGpuParams avP = p;
+                if (avP.avatar_mode == 4u) avP.avatar_mode = 1u; // graceful fallback before VRM picked
+                [enc setTexture:ctx.avatarTex atIndex:0];
+                [enc setBytes:&avP length:sizeof(avP) atIndex:0];
+                dispatch_2d(enc, ctx.psoVtuber, (uint32_t)ctx.avatarTex.width, (uint32_t)ctx.avatarTex.height);
+            }
+        }
+
         // Pass 2A: Studio Gimbal PTZ + Mirror + Edge Despill at source resolution
-        [enc setTexture:ctx.cleanTex atIndex:0];
+        [enc setTexture:activeCleanTex atIndex:0];
         [enc setTexture:ctx.gimbalTex atIndex:1];
         [enc setBytes:&p length:sizeof(p) atIndex:0];
         dispatch_2d(enc, ctx.psoPrepareGimbal, p.src_w, p.src_h);
@@ -670,8 +1010,7 @@ float presence_gpu_render(void *handle,
                 enc = [cb computeCommandEncoder];
                 resolvedUpTex = ctx.upTex;
             } else {
-                // Automatic EASU fallback if resolution unsupported by MetalFX
-                [enc setTexture:ctx.cleanTex atIndex:0];
+                [enc setTexture:activeCleanTex atIndex:0];
                 [enc setTexture:ctx.upTex atIndex:1];
                 [enc setBytes:&p length:sizeof(p) atIndex:0];
                 dispatch_2d(enc, ctx.psoUpscaleEasu, p.out_w, p.out_h);
@@ -679,7 +1018,7 @@ float presence_gpu_render(void *handle,
             }
         }
 
-        // Pass 3: 4K Background Composite + Light Wrap + Skin-Protected CAS + 32-bit Filmic Color Grade
+        // Pass 3: 4K Background + VTuber + Creative Filters + CAS + Filmic Grade + PiP + Lower-Third
         [enc setTexture:resolvedUpTex atIndex:0];
         [enc setTexture:ctx.rawTex atIndex:1];
         [enc setTexture:ctx.lutTex atIndex:2];
@@ -687,6 +1026,9 @@ float presence_gpu_render(void *handle,
         [enc setTexture:ctx.bgMediaTex atIndex:4];
         [enc setTexture:ctx.outTex atIndex:5];
         [enc setTexture:ctx.gimbalTex atIndex:6];
+        [enc setTexture:ctx.avatarTex atIndex:7];
+        [enc setTexture:ctx.pipTex atIndex:8];
+        [enc setTexture:ctx.lowerThirdTex atIndex:9];
         [enc setBytes:&p length:sizeof(p) atIndex:0];
         dispatch_2d(enc, ctx.psoCasGrade, p.out_w, p.out_h);
 

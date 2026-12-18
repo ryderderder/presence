@@ -26,3 +26,9 @@ Licensed under the Apache License, Version 2.0.
 Robust High-Resolution Video Matting with Temporal Guidance (`PeterL1n/RobustVideoMatting`, MobileNetV3 backbone with persistent recurrent memory `r1..r4`, ONNX checkpoint hosted via `LPDoctor/video_matting`).
 
 Licensed under the GNU General Public License v3.0 (GPL-3.0). See https://github.com/PeterL1n/RobustVideoMatting/blob/master/LICENSE for full terms.
+
+## 4. BiSeNet ResNet18 v2 19-Class Face Parsing (`face_parsing.onnx`)
+
+CelebAMask-HQ 19-class semantic face parsing (skin, hair, clothes, eyes, brows, glasses, lips, inner mouth) exported to ONNX via `yakhyo/face-parsing`.
+
+Licensed under the MIT License.

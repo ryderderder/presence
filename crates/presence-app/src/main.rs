@@ -1,19 +1,27 @@
+mod broadcast;
 mod media;
+mod studio_drawers;
 mod ui;
 mod worker;
 
+use broadcast::{BroadcastFeedHandle, BroadcastFeedWindow};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use image::{Frame, RgbaImage};
 use media::BackgroundMediaManager;
-use presence_ai::{gimbal::StudioGimbal, FaceTrackingResult, ProcessTelemetry};
+use presence_ai::{
+    face_mesh::StudioFaceGeometry, gimbal::StudioGimbal, load_vrm_or_glb, FaceTrackingResult,
+    ProcessTelemetry, ReferenceLookStats,
+};
 use presence_capture::{
-    pick_background_media_file, CameraDevice, CameraPermission, MacCaptureSession,
+    pick_avatar_vrm_file, pick_background_media_file, pick_lut_cube_file,
+    pick_reference_photo_file, CameraDevice, CameraPermission, HardwareVideoRecorder,
+    MacCaptureSession, MacMenuBar,
 };
 use presence_gpu::{lut::CubeLut3D, MetalStudioEngine, MetalStudioParams};
 use presence_pipeline::{
-    BackgroundMode, BackgroundRemovalStyle, ColorPreset, FramingPreset, LatencyMetrics,
-    ProfileStore, StudioConfig, UpscaleResolution,
+    AvatarMode, BackgroundMode, BackgroundRemovalStyle, ColorPreset, FramingPreset,
+    LatencyMetrics, ProfileStore, StudioConfig, UpscaleResolution,
 };
 use smallvec::smallvec;
 use std::path::{Path, PathBuf};
@@ -30,48 +38,62 @@ const PREVIEW_W: u32 = 1280;
 const PREVIEW_H: u32 = 720;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenSection {
+pub(crate) enum OpenSection {
     None,
     Background,
     Upscaling,
     FrameGen,
     ColorCamera,
+    Lighting,
+    Grooming,
+    StyleFilters,
+    Vtuber,
     EyeContact,
     FaceTracking,
+    OverlaysPip,
 }
 
-struct PresenceApp {
-    profiles: ProfileStore,
-    config: StudioConfig,
-    metrics: LatencyMetrics,
-    telemetry: ProcessTelemetry,
-    devices: Vec<CameraDevice>,
-    active_device_idx: usize,
-    worker: StudioWorker,
-    gimbal: StudioGimbal,
-    gpu: Option<MetalStudioEngine>,
-    bg_media: BackgroundMediaManager,
-    current_image: Option<Arc<RenderImage>>,
-    last_face: FaceTrackingResult,
-    last_source_arrival: Option<Instant>,
-    last_output_instant: Option<Instant>,
-    last_tick_instant: Instant,
-    source_period_s: f32,
-    src_w: u32,
-    src_h: u32,
-    needs_rerender: bool,
-    calibrated: bool,
-    available_luts: Vec<PathBuf>,
-    active_lut_idx: Option<usize>,
-    last_nonzero_bg_mode: BackgroundMode,
+pub(crate) struct PresenceApp {
+    pub(crate) profiles: ProfileStore,
+    pub(crate) config: StudioConfig,
+    pub(crate) metrics: LatencyMetrics,
+    pub(crate) telemetry: ProcessTelemetry,
+    pub(crate) devices: Vec<CameraDevice>,
+    pub(crate) active_device_idx: usize,
+    pub(crate) worker: StudioWorker,
+    pub(crate) gimbal: StudioGimbal,
+    pub(crate) gpu: Option<MetalStudioEngine>,
+    pub(crate) bg_media: BackgroundMediaManager,
+    pub(crate) current_image: Option<Arc<RenderImage>>,
+    pub(crate) last_face: FaceTrackingResult,
+    pub(crate) last_face_geom: StudioFaceGeometry,
+    pub(crate) ref_look_stats: ReferenceLookStats,
+    pub(crate) ref_look_name: Option<String>,
+    pub(crate) step_away_active: bool,
+    pub(crate) recorder: Option<HardwareVideoRecorder>,
+    pub(crate) broadcast_feed: BroadcastFeedHandle,
+    pub(crate) teleprompter_scroll: f32,
+    pub(crate) last_menubar_sync: Instant,
+    pub(crate) last_source_arrival: Option<Instant>,
+    pub(crate) last_output_instant: Option<Instant>,
+    pub(crate) last_tick_instant: Instant,
+    pub(crate) source_period_s: f32,
+    pub(crate) src_w: u32,
+    pub(crate) src_h: u32,
+    pub(crate) needs_rerender: bool,
+    pub(crate) calibrated: bool,
+    pub(crate) available_luts: Vec<PathBuf>,
+    pub(crate) active_lut_idx: Option<usize>,
+    pub(crate) last_nonzero_bg_mode: BackgroundMode,
 
-    profiles_open: bool,
-    open_section: OpenSection,
-    status_toast: Option<(String, Instant)>,
+    pub(crate) profiles_open: bool,
+    pub(crate) open_section: OpenSection,
+    pub(crate) status_toast: Option<(String, Instant)>,
 }
 
 impl PresenceApp {
     fn new(cx: &mut Context<Self>) -> Self {
+        MacMenuBar::init();
         let devices = MacCaptureSession::list_devices();
         let first_id = devices.first().map(|d| d.id.clone());
 
@@ -113,6 +135,31 @@ impl PresenceApp {
             if config.bg_media_path.is_none() {
                 config.bg_media_path = Some(path.to_string_lossy().into_owned());
             }
+        }
+
+        // Restore saved reference look or custom VRM if configured
+        let mut ref_look_stats = ReferenceLookStats::default();
+        let mut ref_look_name = None;
+        if let Some(rp) = config.reference_photo_path.as_deref()
+            && let Ok((name, stats)) = ReferenceLookStats::analyze_image_file(Path::new(rp))
+        {
+            ref_look_name = Some(name);
+            ref_look_stats = stats;
+        }
+        if let Some(vp) = config.custom_vrm_path.as_deref()
+            && let Ok(vrm) = load_vrm_or_glb(Path::new(vp))
+            && let Some(engine) = &mut gpu
+        {
+            let packed = pack_vrm_vertices(&vrm.vertices);
+            let _ = engine.upload_vrm_mesh(
+                vrm.name,
+                &packed,
+                vrm.vertices.len() as u32,
+                &vrm.indices,
+            );
+        }
+        if let Some(engine) = &mut gpu {
+            engine.set_lower_third(&config.lower_third_name, &config.lower_third_title);
         }
 
         let worker = StudioWorker::start(first_id, config.clone());
@@ -158,6 +205,14 @@ impl PresenceApp {
             bg_media,
             current_image: None,
             last_face: FaceTrackingResult::default(),
+            last_face_geom: StudioFaceGeometry::default(),
+            ref_look_stats,
+            ref_look_name,
+            step_away_active: false,
+            recorder: None,
+            broadcast_feed: BroadcastFeedHandle::default(),
+            teleprompter_scroll: 0.0,
+            last_menubar_sync: Instant::now(),
             last_source_arrival: None,
             last_output_instant: None,
             last_tick_instant: Instant::now(),
@@ -175,7 +230,7 @@ impl PresenceApp {
         }
     }
 
-    fn toggle_section(&mut self, section: OpenSection) {
+    pub(crate) fn toggle_section(&mut self, section: OpenSection) {
         self.open_section = if self.open_section == section {
             OpenSection::None
         } else {
@@ -183,13 +238,162 @@ impl PresenceApp {
         };
     }
 
-    fn set_toast(&mut self, msg: impl Into<String>) {
+    pub(crate) fn set_toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
-    fn mark_changed(&mut self) {
+    pub(crate) fn mark_changed(&mut self) {
         self.needs_rerender = true;
         self.worker.update_config(&self.config);
+    }
+
+    pub(crate) fn sync_lower_third_texture(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            gpu.set_lower_third(&self.config.lower_third_name, &self.config.lower_third_title);
+        }
+    }
+
+    pub(crate) fn import_reference_photo(&mut self) {
+        if let Some(path) = pick_reference_photo_file() {
+            match ReferenceLookStats::analyze_image_file(&path) {
+                Ok((name, stats)) => {
+                    self.ref_look_stats = stats;
+                    self.ref_look_name = Some(name.clone());
+                    self.config.reference_photo_path = Some(path.to_string_lossy().into_owned());
+                    self.config.grooming_enabled = true;
+                    if self.config.reference_look_strength < 0.2 {
+                        self.config.reference_look_strength = 0.72;
+                    }
+                    self.mark_changed();
+                    self.set_toast(format!("Best-Day Look matched: {}", name));
+                }
+                Err(e) => self.set_toast(e),
+            }
+        }
+    }
+
+    pub(crate) fn clear_reference_photo(&mut self) {
+        self.ref_look_stats = ReferenceLookStats::default();
+        self.ref_look_name = None;
+        self.config.reference_photo_path = None;
+        self.config.reference_look_strength = 0.0;
+        self.mark_changed();
+        self.set_toast("Cleared reference photo look");
+    }
+
+    pub(crate) fn import_custom_vrm(&mut self) {
+        if let Some(path) = pick_avatar_vrm_file() {
+            match load_vrm_or_glb(&path) {
+                Ok(vrm) => {
+                    let name = vrm.name.clone();
+                    let packed = pack_vrm_vertices(&vrm.vertices);
+                    let uploaded = self.gpu.as_mut().is_some_and(|g| {
+                        g.upload_vrm_mesh(
+                            name.clone(),
+                            &packed,
+                            vrm.vertices.len() as u32,
+                            &vrm.indices,
+                        )
+                    });
+                    if uploaded {
+                        self.config.custom_vrm_path = Some(path.to_string_lossy().into_owned());
+                        self.config.avatar_mode = AvatarMode::CustomVrm;
+                        self.mark_changed();
+                        self.set_toast(format!("Loaded 3D VRM Avatar: {}", name));
+                    } else {
+                        self.set_toast("Failed to upload VRM mesh to Metal GPU");
+                    }
+                }
+                Err(e) => self.set_toast(e),
+            }
+        }
+    }
+
+    pub(crate) fn import_custom_lut(&mut self) {
+        if let Some(path) = pick_lut_cube_file() {
+            match CubeLut3D::load_from_file(&path) {
+                Ok(lut) => {
+                    let title = lut.title.clone();
+                    if let Some(gpu) = &mut self.gpu
+                        && gpu.load_lut(&lut).is_ok()
+                    {
+                        self.config.lut_path = Some(path.to_string_lossy().into_owned());
+                        if !self.available_luts.contains(&path) {
+                            self.available_luts.push(path.clone());
+                        }
+                        self.active_lut_idx =
+                            self.available_luts.iter().position(|p| p == &path);
+                        self.mark_changed();
+                        self.set_toast(format!("Imported 3D LUT: {}", title));
+                    }
+                }
+                Err(e) => self.set_toast(format!("LUT error: {}", e)),
+            }
+        }
+    }
+
+    pub(crate) fn toggle_step_away(&mut self) {
+        if !self.step_away_active && !self.worker.loop_buffer_ready() {
+            self.set_toast("Capturing natural loop buffer (wait 1 sec)…");
+            return;
+        }
+        self.step_away_active = !self.step_away_active;
+        self.worker.set_step_away(self.step_away_active);
+        if self.step_away_active {
+            self.set_toast("Step-Away Loop active — safe to step away");
+        } else {
+            self.set_toast("Returned to live camera");
+        }
+    }
+
+    pub(crate) fn toggle_video_recording(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            match rec.finish() {
+                Ok(path) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("recording.mp4");
+                    self.set_toast(format!("Saved Movies/Presence/{}", fname));
+                }
+                Err(e) => self.set_toast(format!("Recording error: {}", e)),
+            }
+            return;
+        }
+
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let dir = PathBuf::from(home).join("Movies").join("Presence");
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("Presence_60FPS_{}.mp4", secs));
+        let fps = if self.config.frame_gen_enabled { 60 } else { 30 };
+        match HardwareVideoRecorder::start(path, PREVIEW_W, PREVIEW_H, fps) {
+            Ok(rec) => {
+                self.recorder = Some(rec);
+                self.set_toast("Recording 60 FPS hardware H.264 MP4…");
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    pub(crate) fn open_broadcast_window(&mut self, cx: &mut Context<Self>) {
+        let feed = self.broadcast_feed.clone();
+        let bounds = Bounds::centered(None, size(px(960.0), px(540.0)), cx);
+        let _ = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Presence Clean Broadcast Output".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|cx| BroadcastFeedWindow::new(feed, cx)),
+        );
+        self.set_toast("Opened Clean Broadcast Feed (select in OBS / Discord / Zoom)");
     }
 
     fn is_dirty(&self) -> bool {
@@ -447,13 +651,57 @@ impl PresenceApp {
         }
     }
 
-    fn poll_and_render(&mut self, window: &mut Window) {
+    fn poll_and_render(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let tick_dt = now
             .duration_since(self.last_tick_instant)
             .as_secs_f32()
             .clamp(1.0 / 120.0, 0.15);
         self.last_tick_instant = now;
+
+        // Handle clicks from the native macOS Menu Bar status item
+        let mb = MacMenuBar::poll_actions();
+        if mb.toggle_eye_contact {
+            self.config.eye_contact_enabled = !self.config.eye_contact_enabled;
+            self.mark_changed();
+        }
+        if mb.toggle_background {
+            if self.config.bg_mode == BackgroundMode::Off {
+                let prev = self.last_nonzero_bg_mode;
+                self.set_bg_mode(prev);
+            } else {
+                self.set_bg_mode(BackgroundMode::Off);
+            }
+        }
+        if mb.toggle_step_away {
+            self.toggle_step_away();
+        }
+        if mb.toggle_recording {
+            self.toggle_video_recording();
+        }
+        if mb.toggle_broadcast {
+            self.open_broadcast_window(cx);
+        }
+        if self.last_menubar_sync.elapsed() > Duration::from_secs(1) {
+            self.last_menubar_sync = now;
+            let state = if self.recorder.is_some() {
+                "Recording MP4"
+            } else if self.step_away_active {
+                "Step-Away Loop"
+            } else {
+                "Live Studio"
+            };
+            MacMenuBar::set_status(&format!(
+                "Presence · {} · {:.0} FPS",
+                state,
+                self.metrics.output_fps.max(self.metrics.source_fps)
+            ));
+        }
+
+        // Advance webcam-aligned teleprompter scroll smoothly when playing
+        if self.config.teleprompter_enabled && self.config.teleprompter_playing {
+            self.teleprompter_scroll += tick_dt * (18.0 + self.config.teleprompter_speed * 68.0);
+        }
 
         if let Some((_, ts)) = &self.status_toast
             && ts.elapsed() > Duration::from_secs(3)
@@ -486,11 +734,18 @@ impl PresenceApp {
             self.last_source_arrival = Some(packet.arrived_at);
 
             self.last_face = packet.face;
+            self.last_face_geom = packet.face_geom;
             self.telemetry = packet.telemetry;
 
             if let Some(gpu) = &mut self.gpu {
                 if let Some((mw, mh, mask_data)) = &packet.mask {
                     gpu.push_person_mask(mask_data, *mw, *mh);
+                }
+                if let Some(fm) = &packet.face_masks {
+                    gpu.push_face_parsing_masks(&fm.rgba, fm.width, fm.height);
+                }
+                if let Some((pw, ph, pdata)) = &packet.pip_frame {
+                    gpu.push_pip_frame(pdata, *pw, *ph);
                 }
                 let has_vt_mid = packet.vt_mid_bgra.is_some();
                 let need_flow = self.config.denoise_strength > 0.01
@@ -517,6 +772,7 @@ impl PresenceApp {
             && (got_new_camera_frame
                 || bg_media_updated
                 || self.config.frame_gen_enabled
+                || self.config.avatar_mode != AvatarMode::Off
                 || self.needs_rerender);
 
         if !should_render {
@@ -547,18 +803,24 @@ impl PresenceApp {
         self.metrics.out_width = out_w;
         self.metrics.out_height = out_h;
 
-        let face_cx = if self.last_face.face_detected {
+        let fg = self.last_face_geom;
+        let face_cx = if fg.valid {
+            fg.face_cx
+        } else if self.last_face.face_detected {
             self.last_face.face_bounds.x + self.last_face.face_bounds.width * 0.5
         } else {
             0.5
         };
-        let face_cy = if self.last_face.face_detected {
+        let face_cy = if fg.valid {
+            fg.face_cy
+        } else if self.last_face.face_detected {
             self.last_face.face_bounds.y + self.last_face.face_bounds.height * 0.42
         } else {
             0.42
         };
 
         let grade_on = self.config.color_grading_enabled;
+        let rl = self.ref_look_stats;
         let gpu_params = MetalStudioParams {
             src_w: self.src_w,
             src_h: self.src_h,
@@ -611,10 +873,79 @@ impl PresenceApp {
             bg_has_media: 0,
             bg_media_w: 0,
             bg_media_h: 0,
+            face_valid: u32::from(fg.valid),
+            face_rx: fg.face_rx,
+            face_ry: fg.face_ry,
+            nose_x: fg.nose_x,
+            nose_y: fg.nose_y,
+            chin_x: fg.chin_x,
+            chin_y: fg.chin_y,
+            mouth_l_x: fg.mouth_l_x,
+            mouth_l_y: fg.mouth_l_y,
+            mouth_r_x: fg.mouth_r_x,
+            mouth_r_y: fg.mouth_r_y,
+            mouth_open: fg.mouth_open,
+            iris_r_x: fg.iris_r_x,
+            iris_r_y: fg.iris_r_y,
+            iris_r_rad: fg.iris_r_rad,
+            iris_l_x: fg.iris_l_x,
+            iris_l_y: fg.iris_l_y,
+            iris_l_rad: fg.iris_l_rad,
+            eye_r_open: fg.eye_r_open,
+            eye_l_open: fg.eye_l_open,
+            gaze_x: fg.gaze_x,
+            gaze_y: fg.gaze_y,
+            brow_lift: fg.brow_lift,
+            head_yaw: fg.yaw_deg,
+            head_pitch: fg.pitch_deg,
+            head_roll: fg.roll_deg,
+            relight_enabled: u32::from(self.config.relight_enabled),
+            relight_key_intensity: self.config.relight_key_intensity,
+            relight_key_azimuth: self.config.relight_key_azimuth,
+            relight_key_warmth: self.config.relight_key_warmth,
+            relight_rim_intensity: self.config.relight_rim_intensity,
+            relight_catchlights: self.config.relight_catchlights,
+            relight_fill_shadows: self.config.relight_fill_shadows,
+            grooming_enabled: u32::from(self.config.grooming_enabled),
+            skin_smooth: self.config.skin_smooth,
+            jaw_sculpt: self.config.jaw_sculpt,
+            clean_shaven: self.config.clean_shaven,
+            smile_assist: self.config.smile_assist,
+            teeth_eye_brighten: self.config.teeth_eye_brighten,
+            ref_look_active: u32::from(rl.active),
+            ref_look_strength: self.config.reference_look_strength,
+            ref_skin_r: rl.skin_mean_rgb[0],
+            ref_skin_g: rl.skin_mean_rgb[1],
+            ref_skin_b: rl.skin_mean_rgb[2],
+            ref_target_luma: rl.target_luma,
+            ref_key_azimuth: rl.key_azimuth,
+            ref_warmth_bias: rl.warmth_bias,
+            ref_sat_scale: rl.sat_scale,
+            has_face_parsing: 0,
+            hair_style: self.config.hair_style.as_shader_id(),
+            hair_intensity: self.config.hair_intensity,
+            wardrobe_style: self.config.wardrobe_style.as_shader_id(),
+            wardrobe_intensity: self.config.wardrobe_intensity,
+            creative_filter: self.config.creative_filter.as_shader_id(),
+            avatar_mode: self.config.avatar_mode.as_shader_id(),
+            has_custom_vrm: 0,
+            pip_enabled: u32::from(self.config.pip_enabled),
+            pip_has_frame: 0,
+            pip_corner: self.config.pip_corner.as_shader_id(),
+            pip_scale: self.config.pip_scale,
+            pip_w: 0,
+            pip_h: 0,
+            lower_third_enabled: u32::from(self.config.lower_third_enabled),
+            has_lower_third: 0,
         };
 
         if let Some(gpu) = &mut self.gpu {
             let (preview_bgra, gpu_render_ms) = gpu.render_preview(gpu_params);
+
+            // Feed hardware VideoToolbox H.264 MP4 recorder directly when recording!
+            if let Some(rec) = &mut self.recorder {
+                rec.append_bgra(&preview_bgra, PREVIEW_W, PREVIEW_H);
+            }
 
             if let Some(prev_out) = self.last_output_instant {
                 let dt_out = now.duration_since(prev_out).as_secs_f32();
@@ -638,12 +969,23 @@ impl PresenceApp {
 
             if let Some(rgba) = RgbaImage::from_raw(PREVIEW_W, PREVIEW_H, preview_bgra) {
                 let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
+                self.broadcast_feed.publish(Arc::clone(&render_img));
                 if let Some(old) = self.current_image.replace(render_img) {
                     let _ = window.drop_image(old);
                 }
             }
         }
     }
+}
+
+fn pack_vrm_vertices(verts: &[presence_ai::AvatarVertex]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(verts.len() * 10);
+    for v in verts {
+        out.extend_from_slice(&v.pos);
+        out.extend_from_slice(&v.normal);
+        out.extend_from_slice(&v.color);
+    }
+    out
 }
 
 fn discover_lut_files() -> Vec<PathBuf> {
@@ -686,7 +1028,7 @@ fn discover_lut_files() -> Vec<PathBuf> {
 
 impl Render for PresenceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.poll_and_render(window);
+        self.poll_and_render(window, cx);
 
         let cfg = self.config.clone();
         let budget_ok = self.metrics.within_live_budget();
@@ -780,6 +1122,149 @@ impl Render for PresenceApp {
                             .text_color(rgb(0xffffff))
                             .child(format!("PRESENCE · {}", cfg.upscale_resolution.label())),
                     );
+            }
+
+            // Webcam-Aligned Teleprompter HUD (pinned top-center below webcam lens — NEVER recorded/broadcast!)
+            if cfg.teleprompter_enabled {
+                let words: Vec<&str> = cfg.teleprompter_script.split_whitespace().collect();
+                let chunk_sz = 12usize;
+                let lines: Vec<String> = words
+                    .chunks(chunk_sz)
+                    .map(|c| c.join(" "))
+                    .collect();
+                let line_idx = if lines.is_empty() {
+                    0
+                } else {
+                    ((self.teleprompter_scroll / 48.0) as usize) % lines.len()
+                };
+                let cur_line = lines.get(line_idx).cloned().unwrap_or_default();
+                let next_line = lines
+                    .get((line_idx + 1) % lines.len().max(1))
+                    .cloned()
+                    .unwrap_or_default();
+
+                stage = stage.child(
+                    div()
+                        .absolute()
+                        .top_3()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(540.0))
+                                .px_4()
+                                .py_2p5()
+                                .rounded_xl()
+                                .bg(rgba(0x090b10d8))
+                                .border_1()
+                                .border_color(rgb(0x2c334a))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(cfg.teleprompter_font_size))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xf4f6fc))
+                                        .child(cur_line),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px((cfg.teleprompter_font_size - 3.0).max(12.0)))
+                                        .text_color(rgb(0x8891a8))
+                                        .child(next_line),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .pt_1()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap_1p5()
+                                                .child(dock_pill(
+                                                    "tp-play",
+                                                    if cfg.teleprompter_playing { "Pause" } else { "Play" },
+                                                    cfg.teleprompter_playing,
+                                                    false,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.config.teleprompter_playing =
+                                                            !this.config.teleprompter_playing;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(dock_pill(
+                                                    "tp-reset",
+                                                    "Restart",
+                                                    false,
+                                                    false,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.teleprompter_scroll = 0.0;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                        .child(dock_pill(
+                                            "tp-close",
+                                            "Hide",
+                                            false,
+                                            false,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.config.teleprompter_enabled = false;
+                                                cx.notify();
+                                            }),
+                                        )),
+                                ),
+                        ),
+                );
+            }
+
+            // Step-Away Loop Banner & Live Hardware MP4 Recording Indicator
+            if self.step_away_active {
+                stage = stage.child(
+                    div()
+                        .absolute()
+                        .top_4()
+                        .left_4()
+                        .when(cfg.show_before_after, |d| d.top(px(46.0)))
+                        .px_3()
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(theme::amber())
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x090a0e))
+                        .child("STEP-AWAY LOOP ACTIVE"),
+                );
+            }
+            if let Some(rec) = &self.recorder {
+                let secs = rec.elapsed_secs() as u64;
+                stage = stage.child(
+                    div()
+                        .absolute()
+                        .top_4()
+                        .right_4()
+                        .when(cfg.show_before_after, |d| d.top(px(46.0)))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_3()
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(rgba(0x9b1c1ce8))
+                        .border_1()
+                        .border_color(rgb(0xf05252))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xffffff))
+                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(0xff8080)))
+                        .child(format!("REC {:02}:{:02}", secs / 60, secs % 60)),
+                );
             }
 
             // 100% 4K Pixel Loupe Banner
@@ -899,7 +1384,64 @@ impl Render for PresenceApp {
                                     cx.notify();
                                 }),
                             ))
+                            .child(dock_pill(
+                                "dock-step-away",
+                                if self.step_away_active {
+                                    "I'm Back"
+                                } else {
+                                    "Step Away"
+                                },
+                                self.step_away_active,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_step_away();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dock_pill(
+                                "dock-prompter",
+                                "Prompter",
+                                cfg.teleprompter_enabled,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.config.teleprompter_enabled =
+                                        !this.config.teleprompter_enabled;
+                                    cx.notify();
+                                }),
+                            ))
                             .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(0x262b3b)))
+                            .child(
+                                div()
+                                    .id("dock-rec-mp4")
+                                    .px_3()
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if self.recorder.is_some() {
+                                        rgb(0xdc2626)
+                                    } else {
+                                        rgb(0x24161a)
+                                    })
+                                    .hover(|s| s.bg(rgb(0xef4444)))
+                                    .border_1()
+                                    .border_color(if self.recorder.is_some() {
+                                        rgb(0xf87171)
+                                    } else {
+                                        rgb(0x522229)
+                                    })
+                                    .text_color(rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_video_recording();
+                                        cx.notify();
+                                    }))
+                                    .child(if self.recorder.is_some() {
+                                        "■ Stop Rec"
+                                    } else {
+                                        "● Rec"
+                                    }),
+                            )
                             .child(
                                 div()
                                     .id("dock-snap-4k")
@@ -1870,6 +2412,22 @@ impl Render for PresenceApp {
                         )
                         .child(
                             div()
+                                .id("import-lut-btn")
+                                .px_2p5()
+                                .py(px(6.0))
+                                .rounded_md()
+                                .bg(theme::bg_pill())
+                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .text_color(theme::text_primary())
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_custom_lut();
+                                    cx.notify();
+                                }))
+                                .child("+ .cube"),
+                        )
+                        .child(
+                            div()
                                 .id("reset-color-btn")
                                 .px_3()
                                 .py(px(6.0))
@@ -2271,49 +2829,74 @@ impl Render for PresenceApp {
                                     )),
                             ),
                     )
-                    // Live Telemetry Capsule
+                    // Right Header Controls: Clean Broadcast Feed + Quiet Mode + Live Telemetry Capsule
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
-                            .px_3()
-                            .py(px(5.0))
-                            .rounded_full()
-                            .bg(theme::bg_card())
-                            .border_1()
-                            .border_color(theme::border_subtle())
-                            .text_xs()
+                            .gap_2()
+                            .child(dock_pill(
+                                "hdr-clean-feed",
+                                "Clean Feed",
+                                false,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_broadcast_window(cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dock_pill(
+                                "hdr-quiet-mode",
+                                "Quiet Mode",
+                                false,
+                                false,
+                                cx.listener(|_this, _, _, _cx| {
+                                    MacMenuBar::hide_to_quiet_mode();
+                                }),
+                            ))
                             .child(
                                 div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .px_3()
+                                    .py(px(5.0))
                                     .rounded_full()
-                                    .bg(if budget_ok {
-                                        theme::success()
-                                    } else {
-                                        theme::amber()
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme::text_primary())
-                                    .child(format!(
-                                        "{:.0}→{:.0} FPS · {:.0} ms",
-                                        self.metrics.source_fps,
-                                        self.metrics.output_fps,
-                                        self.metrics.total_ms
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_color(theme::text_muted())
-                                    .child(format!(
-                                        "GPU {:.1}ms · AI {:.1}ms",
-                                        self.metrics.gpu_render_ms,
-                                        self.telemetry.ai_wall_ms
-                                    )),
+                                    .bg(theme::bg_card())
+                                    .border_1()
+                                    .border_color(theme::border_subtle())
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(if budget_ok {
+                                                theme::success()
+                                            } else {
+                                                theme::amber()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child(format!(
+                                                "{:.0}→{:.0} FPS · {:.0} ms",
+                                                self.metrics.source_fps,
+                                                self.metrics.output_fps,
+                                                self.metrics.total_ms
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme::text_muted())
+                                            .child(format!(
+                                                "GPU {:.1}ms · AI {:.1}ms",
+                                                self.metrics.gpu_render_ms,
+                                                self.telemetry.ai_wall_ms
+                                            )),
+                                    ),
                             ),
                     ),
             )
@@ -2367,8 +2950,13 @@ impl Render for PresenceApp {
                                     .child(upscale_card)
                                     .child(fg_card)
                                     .child(color_card)
+                                    .child(self.render_lighting_card(cx))
+                                    .child(self.render_grooming_card(cx))
+                                    .child(self.render_style_filters_card(cx))
+                                    .child(self.render_vtuber_card(cx))
                                     .child(eye_card)
-                                    .child(face_card),
+                                    .child(face_card)
+                                    .child(self.render_overlays_pip_card(cx)),
                             )
                             // Pinned Minimal Hardware Status Footer
                             .child(

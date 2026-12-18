@@ -1,11 +1,16 @@
+use presence_ai::face_mesh::StudioFaceGeometry;
+use presence_ai::face_parsing::SemanticFaceMasks;
 use presence_ai::{BoundingBox, FaceTrackingResult, Point2D, ProcessTelemetry, StudioProcessor};
-use presence_capture::{CameraPermission, MacCaptureSession, RawFaceData};
+use presence_capture::{CameraPermission, MacCaptureSession, RawFaceData, SecondaryCameraSession};
 use presence_gpu::VtFrameInterpolator;
 use presence_pipeline::{BackgroundMode, StudioConfig};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const STEP_AWAY_MAX_FRAMES: usize = 72; // ~2.4 seconds @ 30 FPS seamless ping-pong nodding loop
 
 /// Completed SOTA AI + VideoToolbox ML packet produced on the background worker thread
 /// for zero-stall consumption by the 60 Hz GPUI + MetalFX 4K render loop.
@@ -16,6 +21,9 @@ pub struct ProcessedCameraPacket {
     pub vt_mid_bgra: Option<Vec<u8>>,
     pub raw_bgra: Vec<u8>,
     pub mask: Option<(u32, u32, Vec<u8>)>,
+    pub face_masks: Option<SemanticFaceMasks>,
+    pub face_geom: StudioFaceGeometry,
+    pub pip_frame: Option<(u32, u32, Vec<u8>)>,
     pub face: FaceTrackingResult,
     pub capture_ms: f32,
     pub source_fps: f32,
@@ -25,9 +33,23 @@ pub struct ProcessedCameraPacket {
     pub arrived_at: Instant,
 }
 
+#[derive(Clone)]
+struct LoopFrame {
+    width: u32,
+    height: u32,
+    eye_bgra: Vec<u8>,
+    raw_bgra: Vec<u8>,
+    mask: Option<(u32, u32, Vec<u8>)>,
+    face_masks: Option<SemanticFaceMasks>,
+    face_geom: StudioFaceGeometry,
+    face: FaceTrackingResult,
+    telemetry: ProcessTelemetry,
+}
+
 #[derive(Default)]
 struct SharedInput {
     config: StudioConfig,
+    step_away_active: bool,
     pending_camera_switch: Option<Option<String>>,
 }
 
@@ -39,11 +61,12 @@ struct SharedOutput {
     neural_backend: String,
     vt_ml_supported: bool,
     last_eye_offset_norm: Option<[f32; 2]>,
+    loop_buffer_ready: bool,
 }
 
 /// Non-blocking background studio pipeline worker.
 /// Overlaps MediaPipe 478-pt Iris + DeepWarp CoreML + Apple VideoToolbox ML 60FPS Frame Gen
-/// in parallel with Robust Video Matting (RVM) so the 60 Hz UI & MetalFX 4K GPU loop never stalls.
+/// IN PARALLEL with RVM Recurrent Matting + BiSeNet 19-Class Face Parsing + Dual-Cam PiP + Step-Away Loop!
 pub struct StudioWorker {
     input: Arc<Mutex<SharedInput>>,
     output: Arc<Mutex<SharedOutput>>,
@@ -55,6 +78,7 @@ impl StudioWorker {
     pub fn start(initial_device_id: Option<String>, initial_config: StudioConfig) -> Self {
         let input = Arc::new(Mutex::new(SharedInput {
             config: initial_config,
+            step_away_active: false,
             pending_camera_switch: None,
         }));
         let vt_supported = VtFrameInterpolator::is_supported();
@@ -66,6 +90,7 @@ impl StudioWorker {
             neural_backend: "Initializing AI…".to_string(),
             vt_ml_supported: vt_supported,
             last_eye_offset_norm: None,
+            loop_buffer_ready: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -78,6 +103,7 @@ impl StudioWorker {
             .spawn(move || {
                 let mut capture = MacCaptureSession::new();
                 capture.start(initial_device_id.as_deref());
+                let mut secondary = SecondaryCameraSession::new();
 
                 let mut processor = StudioProcessor::new();
                 let mut vt_interp = VtFrameInterpolator::new();
@@ -89,19 +115,28 @@ impl StudioWorker {
                 }
 
                 let mut prev_fg_enabled = true;
+                let mut loop_buf: VecDeque<LoopFrame> = VecDeque::with_capacity(STEP_AWAY_MAX_FRAMES);
+                let mut loop_cursor: usize = 0;
+                let mut loop_dir: isize = 1;
+                let mut last_loop_emit = Instant::now();
 
                 while !stop_ref.load(Ordering::Relaxed) {
-                    let (cfg, switch_req) = {
+                    let (cfg, step_away, switch_req) = {
                         let mut inp = match in_ref.lock() {
                             Ok(g) => g,
                             Err(_) => break,
                         };
-                        (inp.config.clone(), inp.pending_camera_switch.take())
+                        (
+                            inp.config.clone(),
+                            inp.step_away_active,
+                            inp.pending_camera_switch.take(),
+                        )
                     };
 
                     if let Some(new_dev) = switch_req {
                         capture.start(new_dev.as_deref());
                         processor.reset_temporal_state();
+                        loop_buf.clear();
                         if let Some(vt) = &mut vt_interp {
                             vt.reset();
                         }
@@ -114,8 +149,74 @@ impl StudioWorker {
                         }
                     }
 
+                    // Manage simultaneous secondary camera for Dual-Cam PiP
+                    if cfg.pip_enabled && !secondary.is_running() {
+                        secondary.start(None);
+                    } else if !cfg.pip_enabled && secondary.is_running() {
+                        secondary.stop();
+                    }
+
+                    let pip_frame = secondary
+                        .poll_frame()
+                        .map(|(pw, ph, data)| (pw, ph, data.to_vec()));
+
+                    // Step-Away / Natural Nodding Freeze Loop playback (30 FPS seamless ping-pong)
+                    if step_away && !loop_buf.is_empty() {
+                        if last_loop_emit.elapsed() >= Duration::from_millis(33) {
+                            last_loop_emit = Instant::now();
+                            let len = loop_buf.len();
+                            let idx = loop_cursor.min(len - 1);
+                            let lf = loop_buf[idx].clone();
+
+                            if len > 1 {
+                                let next = loop_cursor as isize + loop_dir;
+                                if next >= len as isize {
+                                    loop_dir = -1;
+                                    loop_cursor = len.saturating_sub(2);
+                                } else if next < 0 {
+                                    loop_dir = 1;
+                                    loop_cursor = 1.min(len - 1);
+                                } else {
+                                    loop_cursor = next as usize;
+                                }
+                            }
+
+                            let (vt_mid_bgra, vt_interp_ms) = if cfg.frame_gen_enabled
+                                && let Some(vt) = vt_interp.as_mut()
+                            {
+                                vt.push_and_interpolate(&lf.eye_bgra, lf.width, lf.height)
+                            } else {
+                                (None, 0.0)
+                            };
+
+                            let packet = ProcessedCameraPacket {
+                                width: lf.width,
+                                height: lf.height,
+                                eye_bgra: lf.eye_bgra,
+                                vt_mid_bgra,
+                                raw_bgra: lf.raw_bgra,
+                                mask: lf.mask,
+                                face_masks: lf.face_masks,
+                                face_geom: lf.face_geom,
+                                pip_frame,
+                                face: lf.face,
+                                capture_ms: 0.2,
+                                source_fps: 30.0,
+                                vision_ms: 0.0,
+                                vt_interp_ms,
+                                telemetry: lf.telemetry,
+                                arrived_at: Instant::now(),
+                            };
+                            if let Ok(mut o) = out_ref.lock() {
+                                o.latest = Some(packet);
+                            }
+                        } else {
+                            thread::sleep(Duration::from_millis(4));
+                        }
+                        continue;
+                    }
+
                     capture.sync_hardware_controls(cfg.lock_hw_exposure, cfg.lock_hw_white_balance);
-                    // Only run Apple Vision segmentation if RVM recurrent neural matting is unavailable
                     capture.sync_segmentation(!has_rvm && cfg.bg_mode != BackgroundMode::Off, false);
 
                     let captured = capture.poll_frame();
@@ -126,7 +227,8 @@ impl StudioWorker {
                         let face = convert_face(&cap.face);
                         let run_vt = cfg.frame_gen_enabled && vt_interp.is_some();
 
-                        // Overlap Eye Contact (5ms) -> Apple VideoToolbox ML (16ms) IN PARALLEL with RVM Matting (12ms)!
+                        // 3-Way Parallel Overlap:
+                        // (478-pt Iris + DeepWarp -> Apple VideoToolbox ML) || RVM Matting || BiSeNet 19-Class
                         let (ai_out, (vt_mid_bgra, vt_interp_ms)) = processor
                             .process_camera_stage_with_post_eye(&cap.frame, &face, &cfg, |eye_bgra| {
                                 if run_vt && let Some(vt) = vt_interp.as_mut() {
@@ -145,6 +247,24 @@ impl StudioWorker {
                             telemetry.seg_ms = cap.face.seg_ms;
                         }
 
+                        // Record into rolling Step-Away natural nodding buffer (every live frame)
+                        if loop_buf.len() >= STEP_AWAY_MAX_FRAMES {
+                            loop_buf.pop_front();
+                        }
+                        loop_buf.push_back(LoopFrame {
+                            width: w,
+                            height: h,
+                            eye_bgra: ai_out.eye_bgra.clone(),
+                            raw_bgra: cap.frame.data.clone(),
+                            mask: mask.clone(),
+                            face_masks: ai_out.face_masks.clone(),
+                            face_geom: ai_out.face_geom,
+                            face: face.clone(),
+                            telemetry: telemetry.clone(),
+                        });
+                        loop_cursor = loop_buf.len().saturating_sub(1);
+                        loop_dir = -1;
+
                         let packet = ProcessedCameraPacket {
                             width: w,
                             height: h,
@@ -152,6 +272,9 @@ impl StudioWorker {
                             vt_mid_bgra,
                             raw_bgra: cap.frame.data,
                             mask,
+                            face_masks: ai_out.face_masks,
+                            face_geom: ai_out.face_geom,
+                            pip_frame,
                             face,
                             capture_ms: cap.capture_ms,
                             source_fps: cap.source_fps,
@@ -166,6 +289,7 @@ impl StudioWorker {
                             o.hw_exposure_supported = cap.hw_exposure_supported;
                             o.hw_wb_lock_supported = cap.hw_wb_lock_supported;
                             o.last_eye_offset_norm = telemetry.last_eye_offset_norm;
+                            o.loop_buffer_ready = loop_buf.len() >= 15;
                             o.latest = Some(packet);
                         }
                     } else {
@@ -178,6 +302,7 @@ impl StudioWorker {
                     }
                 }
 
+                secondary.stop();
                 capture.stop();
             })
             .expect("failed to spawn presence-ai-worker thread");
@@ -193,6 +318,12 @@ impl StudioWorker {
     pub fn update_config(&self, config: &StudioConfig) {
         if let Ok(mut inp) = self.input.lock() {
             inp.config = config.clone();
+        }
+    }
+
+    pub fn set_step_away(&self, active: bool) {
+        if let Ok(mut inp) = self.input.lock() {
+            inp.step_away_active = active;
         }
     }
 
@@ -226,6 +357,10 @@ impl StudioWorker {
 
     pub fn current_eye_offset_norm(&self) -> Option<[f32; 2]> {
         self.output.lock().ok().and_then(|o| o.last_eye_offset_norm)
+    }
+
+    pub fn loop_buffer_ready(&self) -> bool {
+        self.output.lock().map(|o| o.loop_buffer_ready).unwrap_or(false)
     }
 }
 

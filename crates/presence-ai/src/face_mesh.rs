@@ -29,6 +29,43 @@ const IRIS_0_RING: [usize; 4] = [469, 470, 471, 472];
 const IRIS_1_CENTER: usize = 473;
 const IRIS_1_RING: [usize; 4] = [474, 475, 476, 477];
 
+/// Normalized (0..1) 478-point facial landmark geometry exported to Metal GPU for:
+/// - 3D Studio AI Relighting (normal field + eye catchlights)
+/// - Grooming & Expression Assist (double-chin sculpting, clean-shaven beard zone, resting smile)
+/// - 3D Tracked Creative Filters (glasses, cyber visor, neon halo)
+/// - Live 60 FPS VTuber 3D Avatar (gaze, left/right blink, mouth lip-sync, eyebrows, 3D pose)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StudioFaceGeometry {
+    pub valid: bool,
+    pub face_cx: f32,
+    pub face_cy: f32,
+    pub face_rx: f32,
+    pub face_ry: f32,
+    pub nose_x: f32,
+    pub nose_y: f32,
+    pub chin_x: f32,
+    pub chin_y: f32,
+    pub mouth_l_x: f32,
+    pub mouth_l_y: f32,
+    pub mouth_r_x: f32,
+    pub mouth_r_y: f32,
+    pub mouth_open: f32, // 0..1 normalized mouth aperture (MAR)
+    pub iris_r_x: f32,
+    pub iris_r_y: f32,
+    pub iris_r_rad: f32,
+    pub iris_l_x: f32,
+    pub iris_l_y: f32,
+    pub iris_l_rad: f32,
+    pub eye_r_open: f32, // 0..1
+    pub eye_l_open: f32, // 0..1
+    pub gaze_x: f32,     // -1..+1
+    pub gaze_y: f32,     // -1..+1
+    pub brow_lift: f32,  // 0..1
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub roll_deg: f32,
+}
+
 /// High-precision 478-point facial mesh + dedicated 10-point iris detection output.
 #[derive(Debug, Clone)]
 pub struct FaceMeshOutput {
@@ -38,6 +75,8 @@ pub struct FaceMeshOutput {
     pub eye_l: EyeGeometry,
     /// Chin-to-forehead height divided by inter-ocular span.
     pub pitch_ratio: f32,
+    /// Rich normalized 478-pt geometry for GPU relighting, grooming, filters & VTuber avatar.
+    pub studio_geom: StudioFaceGeometry,
 }
 
 /// Google MediaPipe FaceLandmarker V2 (478 3D landmarks + 10 dedicated Iris landmarks)
@@ -230,15 +269,79 @@ impl FaceMeshEngine {
 
         let forehead = pt(10);
         let chin = pt(152);
+        let cheek_l = pt(234);
+        let cheek_r = pt(454);
+        let nose_bridge = pt(168);
+        let mouth_l = pt(61);
+        let mouth_r = pt(291);
+        let lip_top = pt(13);
+        let lip_bot = pt(14);
+        let brow_r = pt(66);
+        let brow_l = pt(296);
+
         let outer_r = pt(33);
         let outer_l = pt(263);
         let face_h = dist2(chin, forehead).sqrt();
+        let face_w = dist2(cheek_r, cheek_l).sqrt();
         let eye_span = dist2(outer_l, outer_r).sqrt().max(1.0);
+
+        let mouth_w = dist2(mouth_r, mouth_l).sqrt().max(1.0);
+        let mouth_h = dist2(lip_bot, lip_top).sqrt();
+        let mouth_open = ((mouth_h / mouth_w - 0.04) / 0.42).clamp(0.0, 1.0);
+
+        let eye_r_open = ((eye_r.ear - 0.11) / 0.22).clamp(0.0, 1.0);
+        let eye_l_open = ((eye_l.ear - 0.11) / 0.22).clamp(0.0, 1.0);
+
+        let gaze_x = (((eye_r.iris.x - eye_r.center.x) / eye_r.eye_w.max(1.0)
+            + (eye_l.iris.x - eye_l.center.x) / eye_l.eye_w.max(1.0))
+            * 2.2)
+            .clamp(-1.0, 1.0);
+        let gaze_y = (((eye_r.iris.y - eye_r.center.y) / eye_r.eye_w.max(1.0)
+            + (eye_l.iris.y - eye_l.center.y) / eye_l.eye_w.max(1.0))
+            * 2.8)
+            .clamp(-1.0, 1.0);
+
+        let brow_dist = ((eye_r.upper_mid.y - brow_r.y) + (eye_l.upper_mid.y - brow_l.y)) * 0.5;
+        let brow_lift = ((brow_dist / eye_span - 0.14) / 0.16).clamp(0.0, 1.0);
+
+        let inv_w = 1.0 / w as f32;
+        let inv_h = 1.0 / h as f32;
+        let studio_geom = StudioFaceGeometry {
+            valid: true,
+            face_cx: ((forehead.x + chin.x + cheek_l.x + cheek_r.x) * 0.25 * inv_w).clamp(0.0, 1.0),
+            face_cy: ((forehead.y + chin.y) * 0.5 * inv_h).clamp(0.0, 1.0),
+            face_rx: (face_w * 0.52 * inv_w).clamp(0.03, 0.45),
+            face_ry: (face_h * 0.52 * inv_h).clamp(0.04, 0.48),
+            nose_x: (nose_bridge.x * inv_w).clamp(0.0, 1.0),
+            nose_y: (nose_bridge.y * inv_h).clamp(0.0, 1.0),
+            chin_x: (chin.x * inv_w).clamp(0.0, 1.0),
+            chin_y: (chin.y * inv_h).clamp(0.0, 1.0),
+            mouth_l_x: (mouth_l.x * inv_w).clamp(0.0, 1.0),
+            mouth_l_y: (mouth_l.y * inv_h).clamp(0.0, 1.0),
+            mouth_r_x: (mouth_r.x * inv_w).clamp(0.0, 1.0),
+            mouth_r_y: (mouth_r.y * inv_h).clamp(0.0, 1.0),
+            mouth_open,
+            iris_r_x: (eye_r.iris.x * inv_w).clamp(0.0, 1.0),
+            iris_r_y: (eye_r.iris.y * inv_h).clamp(0.0, 1.0),
+            iris_r_rad: (eye_r.iris_radius * inv_w).clamp(0.002, 0.04),
+            iris_l_x: (eye_l.iris.x * inv_w).clamp(0.0, 1.0),
+            iris_l_y: (eye_l.iris.y * inv_h).clamp(0.0, 1.0),
+            iris_l_rad: (eye_l.iris_radius * inv_w).clamp(0.002, 0.04),
+            eye_r_open,
+            eye_l_open,
+            gaze_x,
+            gaze_y,
+            brow_lift,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg,
+        };
 
         Ok(Some(FaceMeshOutput {
             eye_r,
             eye_l,
             pitch_ratio: face_h / eye_span,
+            studio_geom,
         }))
     }
 }

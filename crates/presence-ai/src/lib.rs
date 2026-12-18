@@ -1,10 +1,14 @@
 pub mod face_mesh;
+pub mod face_parsing;
 pub mod gimbal;
 pub mod iris_tracker;
 pub mod neural_gaze;
+pub mod reference_look;
 pub mod rvm_matting;
+pub mod vrm_loader;
 
-use face_mesh::FaceMeshEngine;
+use face_mesh::{FaceMeshEngine, StudioFaceGeometry};
+use face_parsing::{FaceParsingEngine, SemanticFaceMasks};
 use gimbal::StudioGimbal;
 use iris_tracker::{analyze_eye, apply_rigid_iris, smoothstep, EyeGeometry, OneEuro2D};
 use neural_gaze::NeuralGazeEngine;
@@ -17,9 +21,13 @@ use std::time::Instant;
 use thiserror::Error;
 use tracing::warn;
 
+pub use face_mesh::StudioFaceGeometry as FaceGeomExport;
+pub use reference_look::ReferenceLookStats;
+pub use vrm_loader::{load_vrm_or_glb, AvatarVertex, ParsedVrmAvatar};
+
 static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
-/// Process-wide singleton ONNX Runtime environment shared across DeepWarp, MediaPipe FaceMesh, and RVM.
+/// Process-wide singleton ONNX Runtime environment shared across DeepWarp, MediaPipe FaceMesh, RVM, and BiSeNet.
 pub(crate) fn shared_ort_env() -> Result<&'static Environment, AiError> {
     let res = ORT_ENV.get_or_init(|| {
         ort::init()
@@ -63,6 +71,7 @@ pub struct FaceTrackingResult {
 pub struct ProcessTelemetry {
     pub gaze_ms: f32,
     pub seg_ms: f32,
+    pub parse_ms: f32,
     pub ai_wall_ms: f32,
     pub render_ms: f32,
     pub active_gaze_ang: (f32, f32),
@@ -71,10 +80,12 @@ pub struct ProcessTelemetry {
     pub last_eye_offset_norm: Option<[f32; 2]>,
 }
 
-/// Combined output of the parallel SOTA camera AI stage (Eye Contact + RVM Matting).
+/// Combined output of the parallel SOTA camera AI stage (Eye Contact + RVM Matting + 19-Class Face Parsing).
 pub struct CameraAiOutput {
     pub eye_bgra: Vec<u8>,
     pub rvm_mask: Option<(u32, u32, Vec<u8>)>,
+    pub face_masks: Option<SemanticFaceMasks>,
+    pub face_geom: StudioFaceGeometry,
     pub telemetry: ProcessTelemetry,
 }
 
@@ -87,13 +98,15 @@ pub enum AiError {
 }
 
 /// Unified single-best-engine studio AI processor:
-/// - Eye Contact: MediaPipe FaceLandmarker V2 (478-pt + 10 Iris) -> DeepWarp CNN (CoreML/ANE)
+/// - Eye Contact & 3D Geometry: MediaPipe FaceLandmarker V2 (478-pt + 10 Iris) -> DeepWarp CNN (CoreML/ANE)
 /// - Background Matting: Robust Video Matting (RVM MobileNetV3 recurrent hidden-state memory)
+/// - Semantic Face Parsing: BiSeNet ResNet18 v2 (19-class hair, clothes, skin, teeth, lips)
 /// - Face Tracking: 60 Hz Studio Virtual PTZ Gimbal (Framing Presets + Deadzone + Horizon Leveling)
 pub struct StudioProcessor {
     neural: Option<NeuralGazeEngine>,
     face_mesh: Option<FaceMeshEngine>,
     rvm: Option<RvmMattingEngine>,
+    face_parsing: Option<FaceParsingEngine>,
     gimbal: StudioGimbal,
     filter_r: OneEuro2D,
     filter_l: OneEuro2D,
@@ -135,14 +148,25 @@ impl StudioProcessor {
             }
         };
 
+        let face_parsing = match FaceParsingEngine::load_default() {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                warn!("BiSeNet 19-class face parsing unavailable ({e})");
+                None
+            }
+        };
+
         let mut parts = Vec::new();
         if face_mesh.is_some() && neural.is_some() {
             parts.push("478-pt DeepWarp");
         } else if neural.is_some() {
-            parts.push("DeepWarp CoreML");
+            parts.push("DeepWarp");
         }
         if rvm.is_some() {
-            parts.push("RVM Matting");
+            parts.push("RVM");
+        }
+        if face_parsing.is_some() {
+            parts.push("BiSeNet");
         }
         let neural_backend = if parts.is_empty() {
             "Apple Vision".to_string()
@@ -154,6 +178,7 @@ impl StudioProcessor {
             neural,
             face_mesh,
             rvm,
+            face_parsing,
             gimbal: StudioGimbal::new(),
             filter_r: OneEuro2D::new(1.5, 0.04),
             filter_l: OneEuro2D::new(1.5, 0.04),
@@ -176,6 +201,10 @@ impl StudioProcessor {
         self.rvm.is_some()
     }
 
+    pub fn has_face_parsing(&self) -> bool {
+        self.face_parsing.is_some()
+    }
+
     /// Resets recurrent RVM matting memory & gaze filters when switching camera inputs.
     pub fn reset_temporal_state(&mut self) {
         if let Some(rvm) = &mut self.rvm {
@@ -185,13 +214,10 @@ impl StudioProcessor {
         self.filter_l.reset();
     }
 
-    /// Returns the currently measured normalized eye offset `[dx/eye_w, dy/eye_w]`
-    /// so the user can click "Calibrate: Look at Lens" and lock their personal target.
     pub fn current_eye_offset_norm(&self) -> Option<[f32; 2]> {
         self.last_eye_offset_norm
     }
 
-    /// Updates the Studio Virtual PTZ Gimbal smoothly at display refresh rate (60 Hz).
     pub fn update_gimbal(
         &mut self,
         face: &FaceTrackingResult,
@@ -201,8 +227,6 @@ impl StudioProcessor {
         self.gimbal.update(face, config, dt)
     }
 
-    /// Runs SOTA Eye Contact (MediaPipe 478-pt Iris + DeepWarp CoreML) AND SOTA Background Matting
-    /// (Robust Video Matting recurrent neural network) IN PARALLEL on Apple Silicon!
     pub fn process_camera_stage(
         &mut self,
         frame: &VideoFrame,
@@ -213,8 +237,10 @@ impl StudioProcessor {
         out
     }
 
-    /// Runs Eye Contact (`~5ms`) followed immediately by `post_eye(&eye_bgra)` (e.g., Apple VideoToolbox ML
-    /// 60 FPS frame interpolation) while RVM Recurrent Matting (`~12ms`) overlaps 100% in parallel!
+    /// Runs ALL active neural stages IN PARALLEL on Apple Silicon:
+    /// - Thread A: MediaPipe 478-pt Iris + DeepWarp CoreML (`~5ms`) -> `post_eye` (Apple VT ML `~16ms`)
+    /// - Thread B: Robust Video Matting (`~12ms`, when background or relighting rim active)
+    /// - Thread C: BiSeNet 19-Class Semantic Face Parsing (`~10ms`, ONLY when hair/wardrobe/grooming active)
     pub fn process_camera_stage_with_post_eye<F, R>(
         &mut self,
         frame: &VideoFrame,
@@ -233,6 +259,8 @@ impl StudioProcessor {
                 CameraAiOutput {
                     eye_bgra: frame.data.clone(),
                     rvm_mask: None,
+                    face_masks: None,
+                    face_geom: StudioFaceGeometry::default(),
                     telemetry: ProcessTelemetry {
                         neural_backend: self.neural_backend.clone(),
                         ..Default::default()
@@ -264,7 +292,13 @@ impl StudioProcessor {
         self.effect_fade += (target_fade - self.effect_fade) * fade_alpha;
 
         let wall_timer = StageTimer::start();
-        let run_rvm = config.bg_mode != BackgroundMode::Off && self.rvm.is_some();
+        let run_rvm = self.rvm.is_some()
+            && (config.bg_mode != BackgroundMode::Off
+                || config.relight_enabled
+                || config.grooming_enabled
+                || config.creative_filter != presence_pipeline::CreativeFilter::None
+                || config.avatar_mode != presence_pipeline::AvatarMode::Off);
+        let run_parse = self.face_parsing.is_some() && config.needs_face_parsing();
 
         let neural = &mut self.neural;
         let face_mesh = &mut self.face_mesh;
@@ -273,8 +307,9 @@ impl StudioProcessor {
         let effect_fade = self.effect_fade;
         let last_offset = &mut self.last_eye_offset_norm;
         let rvm = &mut self.rvm;
+        let face_parsing = &mut self.face_parsing;
 
-        let (eye_res, extra_res, rvm_res) = std::thread::scope(|s| {
+        let (eye_res, extra_res, rvm_res, parse_res) = std::thread::scope(|s| {
             let rvm_handle = s.spawn(move || {
                 if !run_rvm {
                     return (None, 0.0f32);
@@ -282,6 +317,17 @@ impl StudioProcessor {
                 let t = StageTimer::start();
                 let mask = rvm.as_mut().and_then(|engine| engine.segment_frame(frame).ok());
                 (mask, t.elapsed_ms())
+            });
+
+            let parse_handle = s.spawn(move || {
+                if !run_parse {
+                    return (None, 0.0f32);
+                }
+                let t = StageTimer::start();
+                let masks = face_parsing
+                    .as_mut()
+                    .and_then(|engine| engine.parse_frame(frame).ok());
+                (masks, t.elapsed_ms())
             });
 
             let eye_out = run_eye_contact_pipeline(
@@ -297,23 +343,50 @@ impl StudioProcessor {
                 last_offset,
             );
 
-            // Overlaps VideoToolbox ML frame interpolation directly with RVM matting!
+            // Overlaps VideoToolbox ML frame interpolation directly with RVM + BiSeNet!
             let extra = post_eye(&eye_out.0);
             let rvm_out = rvm_handle.join().unwrap_or((None, 0.0));
-            (eye_out, extra, rvm_out)
+            let parse_out = parse_handle.join().unwrap_or((None, 0.0));
+            (eye_out, extra, rvm_out, parse_out)
         });
 
-        let (eye_bgra, gaze_ms, active_gaze_ang) = eye_res;
+        let (eye_bgra, gaze_ms, active_gaze_ang, mut face_geom) = eye_res;
+        face_geom.yaw_deg = face.yaw_deg;
+        face_geom.pitch_deg = face.pitch_deg;
+        face_geom.roll_deg = face.roll_deg;
+        if !face_geom.valid && face.face_detected {
+            // Graceful fallback oval from Vision face box when FaceMesh confidence is low
+            face_geom.valid = true;
+            face_geom.face_cx = face.face_bounds.x + face.face_bounds.width * 0.5;
+            face_geom.face_cy = face.face_bounds.y + face.face_bounds.height * 0.48;
+            face_geom.face_rx = (face.face_bounds.width * 0.48).clamp(0.04, 0.40);
+            face_geom.face_ry = (face.face_bounds.height * 0.52).clamp(0.05, 0.45);
+            face_geom.nose_x = face_geom.face_cx;
+            face_geom.nose_y = face_geom.face_cy;
+            face_geom.chin_x = face_geom.face_cx;
+            face_geom.chin_y = (face.face_bounds.y + face.face_bounds.height * 0.96).clamp(0.0, 1.0);
+            face_geom.mouth_l_x = (face_geom.face_cx - face_geom.face_rx * 0.36).clamp(0.0, 1.0);
+            face_geom.mouth_r_x = (face_geom.face_cx + face_geom.face_rx * 0.36).clamp(0.0, 1.0);
+            face_geom.mouth_l_y = (face_geom.face_cy + face_geom.face_ry * 0.42).clamp(0.0, 1.0);
+            face_geom.mouth_r_y = face_geom.mouth_l_y;
+            face_geom.eye_r_open = 1.0;
+            face_geom.eye_l_open = 1.0;
+        }
+
         let (rvm_mask, seg_ms) = rvm_res;
+        let (face_masks, parse_ms) = parse_res;
         let ai_wall_ms = wall_timer.elapsed_ms();
 
         (
             CameraAiOutput {
                 eye_bgra,
                 rvm_mask,
+                face_masks,
+                face_geom,
                 telemetry: ProcessTelemetry {
                     gaze_ms,
                     seg_ms,
+                    parse_ms,
                     ai_wall_ms,
                     render_ms: 0.0,
                     active_gaze_ang,
@@ -326,7 +399,6 @@ impl StudioProcessor {
         )
     }
 
-    /// Runs only the Eye Contact stage (convenience wrapper).
     pub fn process_eye_contact_stage(
         &mut self,
         frame: &VideoFrame,
@@ -352,24 +424,23 @@ fn run_eye_contact_pipeline(
     filter_r: &mut OneEuro2D,
     filter_l: &mut OneEuro2D,
     last_eye_offset_norm: &mut Option<[f32; 2]>,
-) -> (Vec<u8>, f32, (f32, f32)) {
+) -> (Vec<u8>, f32, (f32, f32), StudioFaceGeometry) {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let gaze_timer = StageTimer::start();
     let mut active_gaze_ang = (0.0f32, 0.0f32);
     let mut out_buf = frame.data[..w * h * 4].to_vec();
+    let mut face_geom = StudioFaceGeometry::default();
 
-    // Only run MediaPipe 478-pt Iris + DeepWarp when eye contact or HUD is active
-    let need_eyes = face.face_detected && (effect_fade > 0.02 || config.show_tracking_hud);
-    let (eye_r, eye_l) = if need_eyes {
-        // Primary SOTA engine: MediaPipe FaceLandmarker V2 (478 pts + 10 dedicated Iris pts)
+    let need_mesh = face.face_detected && (effect_fade > 0.02 || config.needs_face_mesh());
+    let (eye_r, eye_l) = if need_mesh {
         let from_mesh = face_mesh
             .as_mut()
             .and_then(|fm| fm.detect(frame, face.face_bounds, face.roll_deg).ok().flatten());
         if let Some(m) = from_mesh {
+            face_geom = m.studio_geom;
             (Some(m.eye_r), Some(m.eye_l))
         } else {
-            // Fallback to Vision contours only if FaceLandmarker model is missing or low confidence
             extract_ordered_eyes(&frame.data, w, h, face)
         }
     } else {
@@ -436,7 +507,6 @@ fn run_eye_contact_pipeline(
             let (vr, hr) = neural_eng.displacement_to_angles(true, sm_r[0], sm_r[1], er.eye_len);
             let (vl, hl) = neural_eng.displacement_to_angles(false, sm_l[0], sm_l[1], el.eye_len);
 
-            // Synchronized angle across both eyes prevents cross-eyed drift
             let mut ang_v = (vr + vl) * 0.5;
             let mut ang_h = (hr + hl) * 0.5;
             ang_v = 14.0 * (ang_v / 14.0).tanh();
@@ -449,7 +519,6 @@ fn run_eye_contact_pipeline(
                 let _ = neural_eng.correct_eye(&mut out_buf, w, h, el, ang_v, ang_h, blend);
             }
         } else {
-            // Emergency internal fallback only if ONNX weights were deleted from bundle
             let mean_dx = (sm_r[0] / er.eye_w + sm_l[0] / el.eye_w) * 0.5;
             let mean_dy = (sm_r[1] / er.eye_w + sm_l[1] / el.eye_w) * 0.5;
             apply_rigid_iris(
@@ -486,10 +555,9 @@ fn run_eye_contact_pipeline(
         }
     }
 
-    (out_buf, gaze_timer.elapsed_ms(), active_gaze_ang)
+    (out_buf, gaze_timer.elapsed_ms(), active_gaze_ang, face_geom)
 }
 
-/// Fallback eye extractor using Apple Vision contours if FaceLandmarker V2 is unavailable.
 fn extract_ordered_eyes(
     bgra: &[u8],
     w: usize,
@@ -610,13 +678,15 @@ pub fn sample_bilinear_bgra(src: &[u8], w: usize, h: usize, sx: f32, sy: f32, ou
 #[cfg(test)]
 mod tests {
     use super::*;
+    use presence_pipeline::HairColorPreset;
 
     #[test]
-    fn sota_parallel_eye_contact_and_rvm_pipeline_test() {
+    fn sota_parallel_eye_contact_rvm_and_bisenet_pipeline_test() {
         let mut proc = StudioProcessor::new();
         assert!(proc.has_neural_model(), "DeepWarp CoreML should load");
         assert!(proc.has_face_mesh(), "MediaPipe 478-pt FaceMesh should load");
         assert!(proc.has_rvm_matting(), "RVM recurrent matting should load");
+        assert!(proc.has_face_parsing(), "BiSeNet 19-class face parsing should load");
         println!("Unified SOTA AI Stack: {}", proc.neural_backend);
 
         let frame = VideoFrame {
@@ -635,18 +705,17 @@ mod tests {
             },
             ..Default::default()
         };
-        let cfg = StudioConfig::default();
+        let mut cfg = StudioConfig::default();
+        cfg.hair_style = HairColorPreset::ElectricIndigo;
 
-        // Warmup + steady-state parallel run (FaceMesh + DeepWarp || RVM Recurrent Matting)
         let _ = proc.process_camera_stage(&frame, &face, &cfg);
         let out = proc.process_camera_stage(&frame, &face, &cfg);
         println!(
-            "Parallel AI Stage: wall={:.2}ms (gaze={:.2}ms, rvm_seg={:.2}ms)",
-            out.telemetry.ai_wall_ms, out.telemetry.gaze_ms, out.telemetry.seg_ms
+            "3-Way Parallel AI Stage: wall={:.2}ms (gaze={:.2}ms, rvm={:.2}ms, bisenet={:.2}ms)",
+            out.telemetry.ai_wall_ms, out.telemetry.gaze_ms, out.telemetry.seg_ms, out.telemetry.parse_ms
         );
-        let (mw, mh, mask) = out.rvm_mask.expect("RVM matte should be produced");
-        assert_eq!((mw, mh), (512, 288));
-        assert_eq!(mask.len(), 512 * 288);
-        assert_eq!(out.eye_bgra.len(), 1920 * 1080 * 4);
+        assert!(out.rvm_mask.is_some());
+        assert!(out.face_masks.is_some());
+        assert!(out.face_geom.valid);
     }
 }

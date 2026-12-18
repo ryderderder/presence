@@ -20,4 +20,8 @@ echo "Downloading Robust Video Matting (RVM MobileNetV3 recurrent video matting)
 curl -fsSL "https://huggingface.co/LPDoctor/video_matting/resolve/main/rvm_mobilenetv3_fp32.onnx" \
     -o "$MODELS_DIR/rvm_mobilenetv3_fp32.onnx"
 
-echo "All SOTA models saved to $MODELS_DIR"
+echo "Downloading BiSeNet ResNet18 v2 (19-class hair, clothes, skin & mouth face parsing)..."
+curl -fsSL "https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18_v2.onnx" \
+    -o "$MODELS_DIR/face_parsing.onnx"
+
+echo "All 5 SOTA models saved to $MODELS_DIR"

@@ -572,3 +572,175 @@ bool presence_camera_poll_frame(uint64_t last_seq,
         return has_new;
     }
 }
+
+// ============================================================================
+// Secondary Camera Simultaneous Capture (Picture-in-Picture / Desk-View Cam)
+// ============================================================================
+@interface PresenceSecondaryCapture : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property (nonatomic, strong) AVCaptureSession *session;
+@property (nonatomic, strong) dispatch_queue_t captureQueue;
+@property (nonatomic, strong) NSLock *lock;
+@property (nonatomic, strong) NSMutableData *latestBgra;
+@property (nonatomic, assign) uint32_t width;
+@property (nonatomic, assign) uint32_t height;
+@property (nonatomic, assign) uint64_t seq;
+@end
+
+@implementation PresenceSecondaryCapture
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _captureQueue = dispatch_queue_create("com.presence.capture.secondary", DISPATCH_QUEUE_SERIAL);
+        _lock = [[NSLock alloc] init];
+        _latestBgra = [NSMutableData data];
+    }
+    return self;
+}
+
+- (void)startWithDeviceId:(NSString *)deviceId {
+    dispatch_async(self.captureQueue, ^{
+        if (self.session) {
+            [self.session stopRunning];
+            self.session = nil;
+        }
+        NSArray<AVCaptureDevice *> *devices = [shared_controller() discoverDevices];
+        AVCaptureDevice *chosen = nil;
+        if (deviceId && deviceId.length > 0) {
+            for (AVCaptureDevice *dev in devices) {
+                if ([dev.uniqueID isEqualToString:deviceId]) {
+                    chosen = dev;
+                    break;
+                }
+            }
+        }
+        if (!chosen && devices.count > 1) {
+            AVCaptureDevice *primary = shared_controller().activeDevice;
+            for (AVCaptureDevice *dev in devices) {
+                if (!primary || ![dev.uniqueID isEqualToString:primary.uniqueID]) {
+                    chosen = dev;
+                    break;
+                }
+            }
+        }
+        if (!chosen) return;
+
+        NSError *err = nil;
+        AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:chosen error:&err];
+        if (!input || err) return;
+
+        AVCaptureSession *session = [[AVCaptureSession alloc] init];
+        [session beginConfiguration];
+        if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+            session.sessionPreset = AVCaptureSessionPreset1280x720;
+        } else if ([session canSetSessionPreset:AVCaptureSessionPreset640x480]) {
+            session.sessionPreset = AVCaptureSessionPreset640x480;
+        }
+        if ([session canAddInput:input]) [session addInput:input];
+
+        AVCaptureVideoDataOutput *output = [[AVCaptureVideoDataOutput alloc] init];
+        output.alwaysDiscardsLateVideoFrames = YES;
+        output.videoSettings = @{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA)
+        };
+        [output setSampleBufferDelegate:self queue:self.captureQueue];
+        if ([session canAddOutput:output]) [session addOutput:output];
+        [session commitConfiguration];
+        [session startRunning];
+        self.session = session;
+    });
+}
+
+- (void)stop {
+    dispatch_async(self.captureQueue, ^{
+        if (self.session) {
+            [self.session stopRunning];
+            self.session = nil;
+        }
+    });
+}
+
+- (void)captureOutput:(AVCaptureOutput *)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection *)connection {
+    (void)output; (void)connection;
+    CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!imageBuffer) return;
+
+    CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+    size_t w = CVPixelBufferGetWidth(imageBuffer);
+    size_t h = CVPixelBufferGetHeight(imageBuffer);
+    size_t bpr = CVPixelBufferGetBytesPerRow(imageBuffer);
+    uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(imageBuffer);
+    size_t tight = w * 4;
+    size_t total = tight * h;
+
+    if (base && w > 0 && h > 0) {
+        [self.lock lock];
+        if (self.latestBgra.length != total) {
+            [self.latestBgra setLength:total];
+        }
+        uint8_t *dst = (uint8_t *)self.latestBgra.mutableBytes;
+        if (bpr == tight) {
+            memcpy(dst, base, total);
+        } else {
+            for (size_t y = 0; y < h; y++) {
+                memcpy(dst + y * tight, base + y * bpr, tight);
+            }
+        }
+        self.width = (uint32_t)w;
+        self.height = (uint32_t)h;
+        self.seq += 1;
+        [self.lock unlock];
+    }
+    CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+}
+
+@end
+
+static PresenceSecondaryCapture *gSecondary = nil;
+
+static PresenceSecondaryCapture *shared_secondary(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gSecondary = [[PresenceSecondaryCapture alloc] init];
+    });
+    return gSecondary;
+}
+
+void presence_secondary_camera_start(const char *device_id) {
+    @autoreleasepool {
+        NSString *nsId = (device_id && device_id[0] != '\0') ? [NSString stringWithUTF8String:device_id] : nil;
+        [shared_secondary() startWithDeviceId:nsId];
+    }
+}
+
+void presence_secondary_camera_stop(void) {
+    @autoreleasepool {
+        [shared_secondary() stop];
+    }
+}
+
+bool presence_secondary_camera_poll(uint64_t *io_seq,
+                                    uint8_t *out_bgra,
+                                    uint32_t capacity,
+                                    uint32_t *out_w,
+                                    uint32_t *out_h) {
+    @autoreleasepool {
+        if (!io_seq || !out_bgra || !out_w || !out_h) return false;
+        PresenceSecondaryCapture *sec = shared_secondary();
+        [sec.lock lock];
+        bool has_new = (sec.seq > *io_seq && sec.width > 0 && sec.height > 0);
+        uint32_t needed = sec.width * sec.height * 4;
+        if (has_new && capacity >= needed && sec.latestBgra.length >= needed) {
+            memcpy(out_bgra, sec.latestBgra.bytes, needed);
+            *out_w = sec.width;
+            *out_h = sec.height;
+            *io_seq = sec.seq;
+        } else {
+            has_new = false;
+        }
+        [sec.lock unlock];
+        return has_new;
+    }
+}

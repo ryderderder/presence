@@ -51,9 +51,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key>
     <string>dev.presence.studio</string>
     <key>CFBundleVersion</key>
-    <string>0.5.0</string>
+    <string>0.6.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.5.0</string>
+    <string>0.6.0</string>
     <key>CFBundleExecutable</key>
     <string>Presence</string>
     <key>CFBundleIconFile</key>

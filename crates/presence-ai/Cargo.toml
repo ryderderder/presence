@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+image.workspace = true
 ort.workspace = true
 presence-pipeline = { path = "../presence-pipeline" }
 serde.workspace = true

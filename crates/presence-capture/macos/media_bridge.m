@@ -52,6 +52,71 @@ bool presence_pick_media_file(char *out_path, uint32_t buf_len) {
     }
 }
 
+static bool pick_file_with_extensions(NSString *title, NSString *msg, NSArray<NSString *> *exts, char *out_path, uint32_t buf_len) {
+    @autoreleasepool {
+        if (!out_path || buf_len == 0) return false;
+        __block NSString *selected = nil;
+
+        void (^openBlock)(void) = ^{
+            NSOpenPanel *panel = [NSOpenPanel openPanel];
+            panel.canChooseFiles = YES;
+            panel.canChooseDirectories = NO;
+            panel.allowsMultipleSelection = NO;
+            panel.title = title;
+            panel.message = msg;
+
+            NSMutableArray<UTType *> *types = [NSMutableArray array];
+            for (NSString *ext in exts) {
+                UTType *t = [UTType typeWithFilenameExtension:ext];
+                if (t) [types addObject:t];
+            }
+            if (types.count > 0) {
+                panel.allowedContentTypes = types;
+            }
+            if ([panel runModal] == NSModalResponseOK && panel.URL) {
+                selected = panel.URL.path;
+            }
+        };
+
+        if ([NSThread isMainThread]) {
+            openBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), openBlock);
+        }
+
+        if (selected && selected.length > 0) {
+            strncpy(out_path, selected.UTF8String, buf_len - 1);
+            out_path[buf_len - 1] = '\0';
+            return true;
+        }
+        return false;
+    }
+}
+
+bool presence_pick_reference_photo(char *out_path, uint32_t buf_len) {
+    return pick_file_with_extensions(
+        @"Import Reference Photo (Best-Day Look)",
+        @"Choose a well-lit portrait photo (PNG, JPG, WebP) to match its lighting, warmth, and skin polish.",
+        @[@"png", @"jpg", @"jpeg", @"webp"],
+        out_path, buf_len);
+}
+
+bool presence_pick_avatar_file(char *out_path, uint32_t buf_len) {
+    return pick_file_with_extensions(
+        @"Import 3D VTuber Avatar (.vrm / .glb)",
+        @"Choose a VRM or binary glTF (.glb) 3D avatar file.",
+        @[@"vrm", @"glb"],
+        out_path, buf_len);
+}
+
+bool presence_pick_lut_file(char *out_path, uint32_t buf_len) {
+    return pick_file_with_extensions(
+        @"Import Cinema 3D LUT (.cube)",
+        @"Choose an Adobe / DaVinci Resolve .cube 3D LUT file.",
+        @[@"cube"],
+        out_path, buf_len);
+}
+
 // ============================================================================
 // 2. Hardware-Accelerated Seamless Looping Video Background Player (AVFoundation)
 // ============================================================================

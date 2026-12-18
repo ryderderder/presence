@@ -214,6 +214,9 @@ mod ffi {
         ) -> bool;
 
         pub fn presence_pick_media_file(out_path: *mut c_char, buf_len: u32) -> bool;
+        pub fn presence_pick_reference_photo(out_path: *mut c_char, buf_len: u32) -> bool;
+        pub fn presence_pick_avatar_file(out_path: *mut c_char, buf_len: u32) -> bool;
+        pub fn presence_pick_lut_file(out_path: *mut c_char, buf_len: u32) -> bool;
         pub fn presence_video_open(path: *const c_char) -> *mut c_void;
         pub fn presence_video_poll_frame(
             handle: *mut c_void,
@@ -223,6 +226,36 @@ mod ffi {
             out_h: *mut u32,
         ) -> bool;
         pub fn presence_video_close(handle: *mut c_void);
+
+        pub fn presence_recorder_start(
+            output_path: *const c_char,
+            width: u32,
+            height: u32,
+            fps: u32,
+        ) -> *mut c_void;
+        pub fn presence_recorder_append_bgra(
+            handle: *mut c_void,
+            bgra: *const u8,
+            width: u32,
+            height: u32,
+            pts_sec: f64,
+        ) -> bool;
+        pub fn presence_recorder_finish(handle: *mut c_void) -> bool;
+
+        pub fn presence_menubar_init();
+        pub fn presence_menubar_set_status(text: *const c_char);
+        pub fn presence_window_hide_quiet_mode();
+        pub fn presence_menubar_poll_actions() -> u32;
+
+        pub fn presence_secondary_camera_start(device_id: *const c_char);
+        pub fn presence_secondary_camera_stop();
+        pub fn presence_secondary_camera_poll(
+            io_seq: *mut u64,
+            out_bgra: *mut u8,
+            capacity: u32,
+            out_w: *mut u32,
+            out_h: *mut u32,
+        ) -> bool;
     }
 }
 
@@ -231,21 +264,303 @@ mod ffi {
 pub fn pick_background_media_file() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        let mut buf = [0 as c_char; 2048];
-        let ok = unsafe { ffi::presence_pick_media_file(buf.as_mut_ptr(), buf.len() as u32) };
-        if ok {
-            let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            if !s.is_empty() {
-                return Some(PathBuf::from(s));
-            }
-        }
-        None
+        pick_via_fn(ffi::presence_pick_media_file)
     }
     #[cfg(not(target_os = "macos"))]
     {
         None
+    }
+}
+
+/// Opens the native macOS file picker for Reference-Photo Look Transfer (PNG, JPG, WebP).
+pub fn pick_reference_photo_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        pick_via_fn(ffi::presence_pick_reference_photo)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Opens the native macOS file picker for 3D VTuber Avatars (.vrm, .glb).
+pub fn pick_avatar_vrm_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        pick_via_fn(ffi::presence_pick_avatar_file)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Opens the native macOS file picker for Cinema 3D LUTs (.cube).
+pub fn pick_lut_cube_file() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        pick_via_fn(ffi::presence_pick_lut_file)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_via_fn(f: unsafe extern "C" fn(*mut c_char, u32) -> bool) -> Option<PathBuf> {
+    let mut buf = [0 as c_char; 2048];
+    let ok = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) };
+    if ok {
+        let s = unsafe { CStr::from_ptr(buf.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}
+
+/// Hardware-accelerated macOS AVAssetWriter H.264 MP4 studio video recorder.
+pub struct HardwareVideoRecorder {
+    handle: *mut c_void,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    started_at: Instant,
+    finished: bool,
+}
+
+unsafe impl Send for HardwareVideoRecorder {}
+
+impl HardwareVideoRecorder {
+    pub fn start(path: PathBuf, width: u32, height: u32, fps: u32) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let c_path = CString::new(path.to_string_lossy().as_bytes())
+                .map_err(|_| "invalid recording path".to_string())?;
+            let handle = unsafe { ffi::presence_recorder_start(c_path.as_ptr(), width, height, fps) };
+            if handle.is_null() {
+                return Err("AVAssetWriter failed to start hardware MP4 recording".into());
+            }
+            Ok(Self {
+                handle,
+                path,
+                width,
+                height,
+                started_at: Instant::now(),
+                finished: false,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (path, width, height, fps);
+            Err("Hardware video recording is macOS-only".into())
+        }
+    }
+
+    pub fn elapsed_secs(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
+    }
+
+    pub fn append_bgra(&mut self, bgra: &[u8], width: u32, height: u32) -> bool {
+        if self.finished || width != self.width || height != self.height {
+            return false;
+        }
+        if bgra.len() < (width * height * 4) as usize {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::presence_recorder_append_bgra(
+                self.handle,
+                bgra.as_ptr(),
+                width,
+                height,
+                self.elapsed_secs(),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    pub fn finish(mut self) -> Result<PathBuf, String> {
+        self.finished = true;
+        #[cfg(target_os = "macos")]
+        {
+            let ok = unsafe { ffi::presence_recorder_finish(self.handle) };
+            self.handle = std::ptr::null_mut();
+            if ok {
+                Ok(self.path.clone())
+            } else {
+                Err("MP4 recording finalization failed".into())
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("unsupported".into())
+        }
+    }
+}
+
+impl Drop for HardwareVideoRecorder {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if !self.finished && !self.handle.is_null() {
+            self.finished = true;
+            unsafe {
+                let _ = ffi::presence_recorder_finish(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Pending actions clicked by the user in the native macOS Menu Bar status item.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MenuBarActions {
+    pub toggle_eye_contact: bool,
+    pub toggle_background: bool,
+    pub toggle_step_away: bool,
+    pub toggle_recording: bool,
+    pub toggle_broadcast: bool,
+}
+
+/// Quiet macOS menu bar status item (`NSStatusItem`) for running Presence in the background.
+pub struct MacMenuBar;
+
+impl MacMenuBar {
+    pub fn init() {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::presence_menubar_init();
+        }
+    }
+
+    pub fn set_status(text: &str) {
+        #[cfg(target_os = "macos")]
+        if let Ok(c) = CString::new(text) {
+            unsafe {
+                ffi::presence_menubar_set_status(c.as_ptr());
+            }
+        }
+    }
+
+    pub fn hide_to_quiet_mode() {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::presence_window_hide_quiet_mode();
+        }
+    }
+
+    pub fn poll_actions() -> MenuBarActions {
+        #[cfg(target_os = "macos")]
+        let bits = unsafe { ffi::presence_menubar_poll_actions() };
+        #[cfg(not(target_os = "macos"))]
+        let bits = 0u32;
+        MenuBarActions {
+            toggle_eye_contact: (bits & (1 << 0)) != 0,
+            toggle_background: (bits & (1 << 1)) != 0,
+            toggle_step_away: (bits & (1 << 2)) != 0,
+            toggle_recording: (bits & (1 << 3)) != 0,
+            toggle_broadcast: (bits & (1 << 4)) != 0,
+        }
+    }
+}
+
+/// Simultaneous secondary camera session for Picture-in-Picture (e.g. FaceTime + iPhone Continuity / Desk-View).
+pub struct SecondaryCameraSession {
+    last_seq: u64,
+    scratch: Vec<u8>,
+    running: bool,
+}
+
+impl SecondaryCameraSession {
+    pub fn new() -> Self {
+        Self {
+            last_seq: 0,
+            scratch: vec![0u8; 1280 * 720 * 4],
+            running: false,
+        }
+    }
+
+    pub fn start(&mut self, device_id: Option<&str>) {
+        self.last_seq = 0;
+        self.running = true;
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(id) = device_id
+                && let Ok(c_id) = CString::new(id)
+            {
+                unsafe { ffi::presence_secondary_camera_start(c_id.as_ptr()) };
+                return;
+            }
+            unsafe { ffi::presence_secondary_camera_start(std::ptr::null()) };
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if !self.running {
+            return;
+        }
+        self.running = false;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::presence_secondary_camera_stop();
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn poll_frame(&mut self) -> Option<(u32, u32, &[u8])> {
+        if !self.running {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let ok = unsafe {
+                ffi::presence_secondary_camera_poll(
+                    &mut self.last_seq,
+                    self.scratch.as_mut_ptr(),
+                    self.scratch.len() as u32,
+                    &mut w,
+                    &mut h,
+                )
+            };
+            if ok && w > 0 && h > 0 {
+                let len = (w * h * 4) as usize;
+                Some((w, h, &self.scratch[..len]))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
+    }
+}
+
+impl Default for SecondaryCameraSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SecondaryCameraSession {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -528,5 +843,37 @@ impl Default for MacCaptureSession {
 impl Drop for MacCaptureSession {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hardware_avassetwriter_records_valid_mp4() {
+        let out_path = PathBuf::from("/tmp/presence_hw_record_unit_test.mp4");
+        let w = 640u32;
+        let h = 360u32;
+        let mut rec = HardwareVideoRecorder::start(out_path.clone(), w, h, 60)
+            .expect("AVAssetWriter hardware H.264 recorder should start");
+
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for i in 0..12u8 {
+            for px in frame.chunks_exact_mut(4) {
+                px[0] = 40 + i * 10;
+                px[1] = 110;
+                px[2] = 200u8.saturating_sub(i * 10);
+                px[3] = 255;
+            }
+            assert!(rec.append_bgra(&frame, w, h), "frame {i} should append cleanly");
+            std::thread::sleep(std::time::Duration::from_millis(18));
+        }
+
+        let saved = rec.finish().expect("MP4 recording should finalize cleanly");
+        let meta = std::fs::metadata(&saved).expect("MP4 file should exist");
+        println!("Hardware VideoToolbox H.264 MP4 test size: {} bytes", meta.len());
+        assert!(meta.len() > 2048, "MP4 should contain encoded video frames");
+        let _ = std::fs::remove_file(&saved);
     }
 }
