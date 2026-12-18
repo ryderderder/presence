@@ -22,6 +22,26 @@ static _Atomic uint32_t gMenuBarActions = 0;
 
 - (void)setup {
     if (_statusItem) return;
+
+    // Ensure Dock, Cmd+Tab, and system dialogs always show the Presence app icon
+    NSImage *appIcon = [[NSBundle mainBundle] imageForResource:@"AppIcon"];
+    if (!appIcon) {
+        NSString *resPath = [[NSBundle mainBundle] pathForResource:@"AppIcon" ofType:@"icns"];
+        if (resPath) {
+            appIcon = [[NSImage alloc] initWithContentsOfFile:resPath];
+        }
+    }
+    if (!appIcon) {
+        NSString *cwdIcon = [[[NSFileManager defaultManager] currentDirectoryPath]
+            stringByAppendingPathComponent:@"assets/AppIcon.icns"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:cwdIcon]) {
+            appIcon = [[NSImage alloc] initWithContentsOfFile:cwdIcon];
+        }
+    }
+    if (appIcon) {
+        [NSApp setApplicationIconImage:appIcon];
+    }
+
     _statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     if (_statusItem.button) {
         if (@available(macOS 11.0, *)) {
