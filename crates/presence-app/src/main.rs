@@ -1,11 +1,16 @@
+mod media;
+
 use gpui::*;
 use image::{Frame, RgbaImage};
+use media::BackgroundMediaManager;
 use presence_ai::{BoundingBox, FaceTrackingResult, Point2D, ProcessTelemetry, StudioProcessor};
-use presence_capture::{CameraDevice, CameraPermission, MacCaptureSession, RawFaceData};
+use presence_capture::{
+    pick_background_media_file, CameraDevice, CameraPermission, MacCaptureSession, RawFaceData,
+};
 use presence_gpu::{lut::CubeLut3D, MetalStudioEngine, MetalStudioParams};
 use presence_pipeline::{
-    ColorPreset, EyeContactEngine, FramingPreset, LatencyMetrics, ProfileStore, StudioConfig,
-    UpscaleResolution,
+    BackgroundMode, BackgroundRemovalStyle, ColorPreset, EyeContactEngine, FramingPreset,
+    LatencyMetrics, ProfileStore, StudioConfig, UpscaleResolution,
 };
 use smallvec::smallvec;
 use std::path::{Path, PathBuf};
@@ -26,6 +31,7 @@ struct PresenceApp {
     capture: MacCaptureSession,
     processor: StudioProcessor,
     gpu: Option<MetalStudioEngine>,
+    bg_media: BackgroundMediaManager,
     current_image: Option<Arc<RenderImage>>,
     last_face: FaceTrackingResult,
     last_source_arrival: Option<Instant>,
@@ -38,14 +44,16 @@ struct PresenceApp {
     calibrated: bool,
     available_luts: Vec<PathBuf>,
     active_lut_idx: Option<usize>,
+    last_nonzero_bg_mode: BackgroundMode,
 
     // Collapsible feature dropdown states
     profiles_open: bool,
-    eye_contact_open: bool,
-    face_tracking_open: bool,
+    background_open: bool,
     upscaling_open: bool,
     frame_gen_open: bool,
     color_camera_open: bool,
+    eye_contact_open: bool,
+    face_tracking_open: bool,
     camera_output_open: bool,
 
     status_toast: Option<(String, Instant)>,
@@ -87,7 +95,29 @@ impl PresenceApp {
             active_lut_idx = Some(idx);
         }
 
-        // Drive true 60 Hz display/render cadence for Optical-Flow Frame Generation & silky Gimbal
+        let mut bg_media = BackgroundMediaManager::new();
+        // Preload saved replacement background (or first curated background if Replace mode is active)
+        let saved_bg = config.bg_media_path.as_deref().map(PathBuf::from);
+        let initial_bg_path = saved_bg
+            .filter(|p| p.exists())
+            .or_else(|| bg_media.assets.first().map(|a| a.path.clone()));
+        if let Some(path) = initial_bg_path {
+            if let Ok(Some((w, h, bgra))) = bg_media.load_media(&path)
+                && let Some(engine) = &mut gpu
+            {
+                engine.upload_background_media(&bgra, w, h);
+            }
+            if config.bg_media_path.is_none() {
+                config.bg_media_path = Some(path.to_string_lossy().into_owned());
+            }
+        }
+
+        let last_nonzero_bg_mode = if config.bg_mode != BackgroundMode::Off {
+            config.bg_mode
+        } else {
+            BackgroundMode::Blur
+        };
+
         cx.spawn(async |this, cx| {
             loop {
                 cx.background_executor()
@@ -119,6 +149,7 @@ impl PresenceApp {
             capture,
             processor,
             gpu,
+            bg_media,
             current_image: None,
             last_face: FaceTrackingResult::default(),
             last_source_arrival: None,
@@ -131,12 +162,14 @@ impl PresenceApp {
             calibrated: false,
             available_luts,
             active_lut_idx,
+            last_nonzero_bg_mode,
             profiles_open: false,
-            eye_contact_open: false,
-            face_tracking_open: false,
-            upscaling_open: true,
+            background_open: true,
+            upscaling_open: false,
             frame_gen_open: false,
             color_camera_open: false,
+            eye_contact_open: false,
+            face_tracking_open: false,
             camera_output_open: false,
             status_toast: None,
         }
@@ -154,6 +187,68 @@ impl PresenceApp {
         self.profiles.active_profile().config != self.config
     }
 
+    fn set_bg_mode(&mut self, mode: BackgroundMode) {
+        self.config.bg_mode = mode;
+        if mode != BackgroundMode::Off {
+            self.last_nonzero_bg_mode = mode;
+        }
+        if mode == BackgroundMode::Replace {
+            // Ensure an active background asset is loaded immediately
+            if self.bg_media.active_path.is_none()
+                && let Some(first) = self.bg_media.assets.first().map(|a| a.path.clone())
+            {
+                self.select_bg_media(&first);
+            }
+            // Default to crisp replacement (0% blur) when switching from Blur -> Replace
+            if self.config.bg_blur_strength > 0.45 {
+                self.config.bg_blur_strength = 0.0;
+            }
+        } else if mode == BackgroundMode::Blur && self.config.bg_blur_strength < 0.15 {
+            self.config.bg_blur_strength = 0.65;
+        }
+        self.mark_changed();
+    }
+
+    fn select_bg_media(&mut self, path: &Path) {
+        match self.bg_media.load_media(path) {
+            Ok(initial) => {
+                if let Some((w, h, bgra)) = initial
+                    && let Some(gpu) = &mut self.gpu
+                {
+                    gpu.upload_background_media(&bgra, w, h);
+                }
+                self.config.bg_media_path = Some(path.to_string_lossy().into_owned());
+                self.config.bg_mode = BackgroundMode::Replace;
+                self.last_nonzero_bg_mode = BackgroundMode::Replace;
+                self.mark_changed();
+                let label = self.bg_media.active_label();
+                self.set_toast(format!("Background: {}", label));
+            }
+            Err(e) => self.set_toast(e),
+        }
+    }
+
+    fn import_bg_media(&mut self) {
+        if let Some(chosen) = pick_background_media_file() {
+            match self.bg_media.import_file(&chosen) {
+                Ok((dest_path, initial)) => {
+                    if let Some((w, h, bgra)) = initial
+                        && let Some(gpu) = &mut self.gpu
+                    {
+                        gpu.upload_background_media(&bgra, w, h);
+                    }
+                    self.config.bg_media_path = Some(dest_path.to_string_lossy().into_owned());
+                    self.config.bg_mode = BackgroundMode::Replace;
+                    self.last_nonzero_bg_mode = BackgroundMode::Replace;
+                    self.mark_changed();
+                    let label = self.bg_media.active_label();
+                    self.set_toast(format!("Imported \"{}\"", label));
+                }
+                Err(e) => self.set_toast(e),
+            }
+        }
+    }
+
     fn select_profile(&mut self, index: usize) {
         if index < self.profiles.profiles.len() {
             self.profiles.active_index = index;
@@ -161,7 +256,19 @@ impl PresenceApp {
             if !self.processor.has_neural_model() {
                 self.config.eye_contact_engine = EyeContactEngine::RigidIris;
             }
+            if self.config.bg_mode != BackgroundMode::Off {
+                self.last_nonzero_bg_mode = self.config.bg_mode;
+            }
             self.sync_lut_from_config();
+            if let Some(bg_path) = self.config.bg_media_path.clone() {
+                let p = PathBuf::from(bg_path);
+                if p.exists()
+                    && let Ok(Some((w, h, bgra))) = self.bg_media.load_media(&p)
+                    && let Some(gpu) = &mut self.gpu
+                {
+                    gpu.upload_background_media(&bgra, w, h);
+                }
+            }
             self.profiles.save();
             self.profiles_open = false;
             self.needs_rerender = true;
@@ -300,18 +407,19 @@ impl PresenceApp {
         self.set_toast("Reset color grade");
     }
 
-    /// Saves a genuine full-resolution PNG (e.g., 3840x2160 4K UHD) straight from the Metal GPU!
     fn snap_full_res_photo(&mut self) {
         let Some(gpu) = &self.gpu else {
             self.set_toast("Metal GPU not ready");
             return;
         };
-        let (out_w, out_h) = self.config.upscale_resolution.dimensions(self.src_w, self.src_h);
+        let (out_w, out_h) = self
+            .config
+            .upscale_resolution
+            .dimensions(self.src_w, self.src_h);
         let Some((w, h, mut bgra)) = gpu.read_full_resolution_bgra(out_w, out_h) else {
             self.set_toast("Waiting for first frame…");
             return;
         };
-        // Swizzle BGRA -> RGBA for standard PNG output
         for px in bgra.chunks_exact_mut(4) {
             px.swap(0, 2);
         }
@@ -347,11 +455,25 @@ impl PresenceApp {
             self.status_toast = None;
         }
 
-        // Sync AVFoundation hardware exposure / white balance locks
+        // Sync AVFoundation hardware locks & Apple Neural Engine person segmentation state
         self.capture
             .sync_hardware_controls(self.config.lock_hw_exposure, self.config.lock_hw_white_balance);
+        self.capture.sync_segmentation(
+            self.config.bg_mode != BackgroundMode::Off,
+            self.config.bg_ultra_quality,
+        );
 
-        // 1. Check if a new real camera frame arrived (~30 FPS)
+        // Advance animated GIF or looping hardware-decoded MP4/MOV video background
+        let mut bg_media_updated = false;
+        if self.config.bg_mode == BackgroundMode::Replace
+            && let Some((mw, mh, bgra)) = self.bg_media.poll_next_frame()
+            && let Some(gpu) = &mut self.gpu
+        {
+            gpu.upload_background_media(bgra, mw, mh);
+            bg_media_updated = true;
+        }
+
+        // Poll new real camera frame + ANE person segmentation matte
         let mut got_new_camera_frame = false;
         if let Some(captured) = self.capture.poll_frame() {
             got_new_camera_frame = true;
@@ -362,22 +484,26 @@ impl PresenceApp {
             self.metrics.source_fps = captured.source_fps;
             self.metrics.capture_ms = captured.capture_ms;
             self.metrics.vision_ms = captured.face.ai_ms;
+            self.metrics.seg_ms = captured.face.seg_ms;
             self.source_period_s = (1.0 / captured.source_fps.max(10.0)).clamp(0.015, 0.10);
             self.last_source_arrival = Some(now);
 
             let face = convert_face(&captured.face);
             self.last_face = face.clone();
 
-            // Run DeepWarp CoreML / Rigid Iris Eye Contact on the new source frame
             let (eye_bgra, eye_telemetry) =
                 self.processor
                     .process_eye_contact_stage(&captured.frame, &face, &self.config);
             self.metrics.gaze_ms = eye_telemetry.gaze_ms;
             self.telemetry = eye_telemetry;
 
-            // Upload to Apple Silicon Metal GPU + compute 3-level optical flow pyramid
             if let Some(gpu) = &mut self.gpu {
-                let need_flow = self.config.frame_gen_enabled || self.config.denoise_strength > 0.01;
+                if let Some(mask) = &captured.mask {
+                    gpu.push_person_mask(&mask.data, mask.width, mask.height);
+                }
+                let need_flow = self.config.frame_gen_enabled
+                    || self.config.denoise_strength > 0.01
+                    || self.config.bg_mode != BackgroundMode::Off;
                 let flow_ms = gpu.push_source_frame(
                     &eye_bgra,
                     &captured.frame.data,
@@ -389,33 +515,30 @@ impl PresenceApp {
             }
         }
 
-        // 2. Decide whether to render this 60 Hz display tick:
-        //    - Always on a new real camera frame
-        //    - Always on intermediate 60 Hz ticks when Frame Generation is ON
-        //    - Immediately when user tweaks a studio setting
         let has_gpu_frame = self.gpu.as_ref().is_some_and(|g| g.has_frame());
         let should_render = has_gpu_frame
-            && (got_new_camera_frame || self.config.frame_gen_enabled || self.needs_rerender);
+            && (got_new_camera_frame
+                || bg_media_updated
+                || self.config.frame_gen_enabled
+                || self.needs_rerender);
 
         if !should_render {
             return;
         }
         self.needs_rerender = false;
 
-        // Smooth 60 Hz Studio Gimbal PTZ update
         let gimbal = self
             .processor
             .update_gimbal(&self.last_face, &self.config, tick_dt);
         self.telemetry.gimbal_zoom = gimbal.zoom;
 
-        // Compute monotonic Frame Generation phase (0.0 -> 0.5 -> 1.0 between source frames)
         let (interp_alpha, fg_latency_ms) = if self.config.frame_gen_enabled {
             let elapsed = self
                 .last_source_arrival
                 .map(|t| now.duration_since(t).as_secs_f32())
                 .unwrap_or(0.0);
             let alpha = (elapsed / self.source_period_s).clamp(0.0, 1.0);
-            (alpha, self.source_period_s * 500.0) // half a source frame (~16.7ms at 30fps)
+            (alpha, self.source_period_s * 500.0)
         } else {
             (1.0, 0.0)
         };
@@ -477,16 +600,24 @@ impl PresenceApp {
                 0
             },
             lut_intensity: if grade_on { self.config.lut_intensity } else { 0.0 },
-            has_custom_lut: 0, // overwritten by Metal engine
+            has_custom_lut: 0,
             frame_counter: 0,
             face_cx,
             face_cy,
+            bg_mode: self.config.bg_mode.as_shader_id(),
+            bg_removal_style: self.config.bg_removal_style.as_shader_id(),
+            bg_blur_strength: self.config.bg_blur_strength,
+            bg_edge_refine: self.config.bg_edge_refine,
+            bg_light_wrap: self.config.bg_light_wrap,
+            bg_has_mask: 0,
+            bg_has_media: 0,
+            bg_media_w: 0,
+            bg_media_h: 0,
         };
 
         if let Some(gpu) = &mut self.gpu {
             let (preview_bgra, gpu_render_ms) = gpu.render_preview(gpu_params);
 
-            // Track live output FPS
             if let Some(prev_out) = self.last_output_instant {
                 let dt_out = now.duration_since(prev_out).as_secs_f32();
                 if dt_out > 0.001 {
@@ -624,6 +755,17 @@ impl Render for PresenceApp {
             .and_then(|g| g.active_lut_name.clone())
             .unwrap_or_else(|| "None (Click to Load)".to_string());
 
+        let bg_assets: Vec<(usize, String, &'static str, PathBuf, bool)> = self
+            .bg_media
+            .assets
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let is_active = self.bg_media.active_path.as_ref() == Some(&a.path);
+                (i, a.name.clone(), a.kind.badge(), a.path.clone(), is_active)
+            })
+            .collect();
+
         // ================= STAGE VIEW =================
         let stage_content = if let Some(image) = self.current_image.clone() {
             let mut stage = div()
@@ -693,7 +835,6 @@ impl Render for PresenceApp {
                 );
             }
 
-            // WYSIWYG Broadcast & Pipeline Resolution Badge
             stage = stage.child(
                 div()
                     .absolute()
@@ -862,7 +1003,285 @@ impl Render for PresenceApp {
             profiles_card = profiles_card.child(list).child(actions);
         }
 
-        // ================= 2. 4K UPSCALING CARD =================
+        // ================= 2. BACKGROUND STUDIO CARD =================
+        let bg_active = cfg.bg_mode != BackgroundMode::Off;
+        let mut bg_card = card_shell(bg_active).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("bg-dropdown-header")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.background_open = !this.background_open;
+                            cx.notify();
+                        }))
+                        .child(chevron(self.background_open))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Background"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("toggle-bg-quick")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .bg(if bg_active {
+                            rgb(0x5865f2)
+                        } else {
+                            rgb(0x262933)
+                        })
+                        .text_color(if bg_active {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0x949ba4)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.config.bg_mode == BackgroundMode::Off {
+                                let prev = this.last_nonzero_bg_mode;
+                                this.set_bg_mode(prev);
+                            } else {
+                                this.set_bg_mode(BackgroundMode::Off);
+                            }
+                            cx.notify();
+                        }))
+                        .child(cfg.bg_mode.label()),
+                ),
+        );
+
+        if self.background_open {
+            bg_card = bg_card.child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .text_xs()
+                    .child(bg_mode_chip("Off", BackgroundMode::Off, cfg.bg_mode, cx))
+                    .child(bg_mode_chip("Blur", BackgroundMode::Blur, cfg.bg_mode, cx))
+                    .child(bg_mode_chip("Remove", BackgroundMode::Remove, cfg.bg_mode, cx))
+                    .child(bg_mode_chip("Replace", BackgroundMode::Replace, cfg.bg_mode, cx)),
+            );
+
+            match cfg.bg_mode {
+                BackgroundMode::Blur => {
+                    bg_card = bg_card.child(stepper_row(
+                        "bg-blur",
+                        "DSLR Bokeh",
+                        format!("{:.0}%", cfg.bg_blur_strength * 100.0),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.bg_blur_strength =
+                                (this.config.bg_blur_strength - 0.10).clamp(0.05, 1.0);
+                            this.mark_changed();
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.bg_blur_strength =
+                                (this.config.bg_blur_strength + 0.10).clamp(0.05, 1.0);
+                            this.mark_changed();
+                            cx.notify();
+                        }),
+                    ));
+                }
+                BackgroundMode::Remove => {
+                    bg_card = bg_card.child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .text_xs()
+                            .child(removal_chip(
+                                BackgroundRemovalStyle::StudioDark,
+                                cfg.bg_removal_style,
+                                cx,
+                            ))
+                            .child(removal_chip(
+                                BackgroundRemovalStyle::PureBlack,
+                                cfg.bg_removal_style,
+                                cx,
+                            ))
+                            .child(removal_chip(
+                                BackgroundRemovalStyle::ChromaGreen,
+                                cfg.bg_removal_style,
+                                cx,
+                            ))
+                            .child(removal_chip(
+                                BackgroundRemovalStyle::StudioLight,
+                                cfg.bg_removal_style,
+                                cx,
+                            )),
+                    );
+                }
+                BackgroundMode::Replace => {
+                    bg_card = bg_card.child(
+                        div()
+                            .id("import-bg-media-btn")
+                            .py_1p5()
+                            .flex()
+                            .justify_center()
+                            .rounded_md()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(rgb(0x2a5438))
+                            .hover(|s| s.bg(rgb(0x356946)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_bg_media();
+                                cx.notify();
+                            }))
+                            .child("+ Import Media (PNG/JPG/WebP/GIF/Video)"),
+                    );
+
+                    let mut media_list = div().flex().flex_col().gap_1();
+                    for (idx, name, badge, path, is_active) in bg_assets {
+                        media_list = media_list.child(
+                            div()
+                                .id(("bg-media-item", idx))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .text_xs()
+                                .cursor_pointer()
+                                .bg(if is_active { rgb(0x3c4373) } else { rgb(0x1d2029) })
+                                .hover(|s| s.bg(rgb(0x2a2e3d)))
+                                .text_color(if is_active { rgb(0xffffff) } else { rgb(0xdbe0e8) })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_bg_media(&path);
+                                    cx.notify();
+                                }))
+                                .child(name)
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(rgb(0x13151a))
+                                        .text_color(rgb(0x949ba4))
+                                        .child(badge),
+                                ),
+                        );
+                    }
+                    bg_card = bg_card.child(media_list).child(stepper_row(
+                        "bg-rep-blur",
+                        "Depth Blur",
+                        format!("{:.0}%", cfg.bg_blur_strength * 100.0),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.bg_blur_strength =
+                                (this.config.bg_blur_strength - 0.10).clamp(0.0, 1.0);
+                            this.mark_changed();
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.bg_blur_strength =
+                                (this.config.bg_blur_strength + 0.10).clamp(0.0, 1.0);
+                            this.mark_changed();
+                            cx.notify();
+                        }),
+                    ));
+                }
+                BackgroundMode::Off => {}
+            }
+
+            if cfg.bg_mode != BackgroundMode::Off {
+                bg_card = bg_card
+                    .child(stepper_row(
+                        "bg-edge",
+                        "Hair Edge Refine",
+                        format!("{:.0}%", cfg.bg_edge_refine * 100.0),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.bg_edge_refine =
+                                (this.config.bg_edge_refine - 0.10).clamp(0.0, 1.0);
+                            this.mark_changed();
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.bg_edge_refine =
+                                (this.config.bg_edge_refine + 0.10).clamp(0.0, 1.0);
+                            this.mark_changed();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(stepper_row(
+                        "bg-wrap",
+                        "Light Wrap",
+                        format!("{:.0}%", cfg.bg_light_wrap * 100.0),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.bg_light_wrap =
+                                (this.config.bg_light_wrap - 0.10).clamp(0.0, 1.0);
+                            this.mark_changed();
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.config.bg_light_wrap =
+                                (this.config.bg_light_wrap + 0.10).clamp(0.0, 1.0);
+                            this.mark_changed();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1p5()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .id("bg-qual-balanced")
+                                    .flex_1()
+                                    .py_1()
+                                    .flex()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .bg(if !cfg.bg_ultra_quality {
+                                        rgb(0x3c4373)
+                                    } else {
+                                        rgb(0x20232d)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.bg_ultra_quality = false;
+                                        cx.notify();
+                                    }))
+                                    .child("Matte: Fast"),
+                            )
+                            .child(
+                                div()
+                                    .id("bg-qual-ultra")
+                                    .flex_1()
+                                    .py_1()
+                                    .flex()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .bg(if cfg.bg_ultra_quality {
+                                        rgb(0x3c4373)
+                                    } else {
+                                        rgb(0x20232d)
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.bg_ultra_quality = true;
+                                        cx.notify();
+                                    }))
+                                    .child("Matte: Ultra Hair"),
+                            ),
+                    );
+            }
+        }
+
+        // ================= 3. 4K UPSCALING CARD =================
         let is_upscaling = cfg.upscale_resolution != UpscaleResolution::Native;
         let mut upscale_card = card_shell(is_upscaling).child(
             div()
@@ -1054,7 +1473,7 @@ impl Render for PresenceApp {
                 );
         }
 
-        // ================= 3. FRAME GENERATION CARD =================
+        // ================= 4. FRAME GENERATION CARD =================
         let mut fg_card = card_shell(cfg.frame_gen_enabled).child(
             div()
                 .flex()
@@ -1125,22 +1544,15 @@ impl Render for PresenceApp {
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_xs().text_color(rgb(0x949ba4)).child("Anti-Ghosting"))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1p5()
-                                .text_xs()
-                                .child(motion_chip("Relaxed", 0.7, cfg.motion_sensitivity, cx))
-                                .child(motion_chip("Balanced", 1.0, cfg.motion_sensitivity, cx))
-                                .child(motion_chip("Strict", 1.4, cfg.motion_sensitivity, cx)),
-                        ),
+                        .gap_1p5()
+                        .text_xs()
+                        .child(motion_chip("Relaxed", 0.7, cfg.motion_sensitivity, cx))
+                        .child(motion_chip("Balanced", 1.0, cfg.motion_sensitivity, cx))
+                        .child(motion_chip("Strict", 1.4, cfg.motion_sensitivity, cx)),
                 );
         }
 
-        // ================= 4. COLOR GRADING & CAMERA CARD =================
+        // ================= 5. COLOR GRADING & CAMERA CARD =================
         let mut color_card = card_shell(cfg.color_grading_enabled).child(
             div()
                 .flex()
@@ -1427,7 +1839,7 @@ impl Render for PresenceApp {
                 );
         }
 
-        // ================= 5. EYE CONTACT CARD =================
+        // ================= 6. EYE CONTACT CARD =================
         let mut eye_card = card_shell(cfg.eye_contact_enabled).child(
             div()
                 .flex()
@@ -1580,7 +1992,7 @@ impl Render for PresenceApp {
                 );
         }
 
-        // ================= 6. FACE TRACKING GIMBAL CARD =================
+        // ================= 7. FACE TRACKING GIMBAL CARD =================
         let mut face_card = card_shell(cfg.face_tracking_enabled).child(
             div()
                 .flex()
@@ -1681,7 +2093,7 @@ impl Render for PresenceApp {
                 );
         }
 
-        // ================= 7. CAMERA & BROADCAST OUTPUT CARD =================
+        // ================= 8. OUTPUT & TOOLS CARD =================
         let mut output_card = card_shell(false).child(
             div()
                 .id("output-dropdown-header")
@@ -1815,7 +2227,6 @@ impl Render for PresenceApp {
             .size_full()
             .bg(rgb(0x111216))
             .text_color(rgb(0xf2f3f5))
-            // Top bar
             .child(
                 div()
                     .flex()
@@ -1875,7 +2286,6 @@ impl Render for PresenceApp {
                                     .child("Before / After"),
                             ),
                     )
-                    // Live Latency Monitor HUD
                     .child(
                         div()
                             .flex()
@@ -1901,14 +2311,13 @@ impl Render for PresenceApp {
                                     )),
                             )
                             .child(div().text_color(rgb(0x949ba4)).child(format!(
-                                "GPU {:.1}ms | Flow {:.1}ms | Gaze {:.1}ms",
+                                "GPU {:.1}ms | Seg {:.1}ms | Gaze {:.1}ms",
                                 self.metrics.gpu_render_ms,
-                                self.metrics.flow_ms,
+                                self.metrics.seg_ms,
                                 self.metrics.gaze_ms
                             ))),
                     ),
             )
-            // Main workspace
             .child(
                 div()
                     .flex()
@@ -1916,7 +2325,6 @@ impl Render for PresenceApp {
                     .p_5()
                     .gap_5()
                     .overflow_hidden()
-                    // Live video preview stage
                     .child(
                         div()
                             .flex()
@@ -1928,13 +2336,12 @@ impl Render for PresenceApp {
                             .overflow_hidden()
                             .child(stage_content),
                     )
-                    // Right collapsible studio rail
                     .child(
                         div()
                             .id("control-rail")
                             .flex()
                             .flex_col()
-                            .w(px(320.0))
+                            .w(px(324.0))
                             .p_3p5()
                             .gap_2()
                             .overflow_y_scroll()
@@ -1958,13 +2365,13 @@ impl Render for PresenceApp {
                                     .text_color(rgb(0x949ba4))
                                     .child("STUDIO PIPELINE"),
                             )
+                            .child(bg_card)
                             .child(upscale_card)
                             .child(fg_card)
                             .child(color_card)
                             .child(eye_card)
                             .child(face_card)
                             .child(output_card)
-                            // Hardware Telemetry Footer
                             .child(
                                 div()
                                     .mt_2()
@@ -2073,6 +2480,54 @@ fn stepper_row(
                         .child("+"),
                 ),
         )
+}
+
+fn bg_mode_chip(
+    label: &'static str,
+    target: BackgroundMode,
+    current: BackgroundMode,
+    cx: &mut Context<PresenceApp>,
+) -> impl IntoElement {
+    let active = target == current;
+    div()
+        .id(("bgmode", target.as_shader_id() as usize))
+        .flex_1()
+        .py_1()
+        .flex()
+        .justify_center()
+        .rounded_md()
+        .bg(if active { rgb(0x5865f2) } else { rgb(0x20232d) })
+        .text_color(if active { rgb(0xffffff) } else { rgb(0x949ba4) })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_bg_mode(target);
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn removal_chip(
+    target: BackgroundRemovalStyle,
+    current: BackgroundRemovalStyle,
+    cx: &mut Context<PresenceApp>,
+) -> impl IntoElement {
+    let active = target == current;
+    div()
+        .id(("bgrem", target.as_shader_id() as usize))
+        .flex_1()
+        .py_1()
+        .flex()
+        .justify_center()
+        .rounded_md()
+        .bg(if active { rgb(0x3c4373) } else { rgb(0x20232d) })
+        .text_color(if active { rgb(0xffffff) } else { rgb(0x949ba4) })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.config.bg_removal_style = target;
+            this.mark_changed();
+            cx.notify();
+        }))
+        .child(target.label())
 }
 
 fn res_chip(
@@ -2254,7 +2709,7 @@ fn main() {
     tracing_subscriber::fmt::init();
 
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -19,6 +19,7 @@ pub struct LatencyMetrics {
     pub output_fps: f32,
     pub capture_ms: f32,
     pub vision_ms: f32,
+    pub seg_ms: f32,
     pub gaze_ms: f32,
     pub flow_ms: f32,
     pub gpu_render_ms: f32,
@@ -42,31 +43,23 @@ impl LatencyMetrics {
 /// Eye-contact synthesis engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EyeContactEngine {
-    /// DeepWarp CNN via ONNX Runtime + CoreML (learned optical flow + lighting correction).
     NeuralDeepWarp,
-    /// Rigid iris translation with seamless sclera stretch.
     RigidIris,
 }
 
 /// Studio gimbal framing preset for Face Tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FramingPreset {
-    /// Close-up podcast / headshot crop.
     Tight,
-    /// Classic head-and-shoulders studio framing.
     Studio,
-    /// Wide desk shot with gentle pan/tilt tracking.
     Wide,
 }
 
 /// Target GPU super-resolution output resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpscaleResolution {
-    /// Pass through camera native resolution (e.g. 1080p/720p).
     Native,
-    /// 2560x1440 QHD Cinema ISP upscale.
     Qhd2K,
-    /// 3840x2160 4K UHD Cinema ISP upscale.
     Uhd4K,
 }
 
@@ -120,8 +113,65 @@ impl ColorPreset {
     }
 }
 
-/// Active camera, GPU super-resolution, frame gen, color grading & AI settings.
-/// Everything here defines the exact WYSIWYG broadcast output feed.
+/// Studio background processing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundMode {
+    Off,
+    Blur,
+    Remove,
+    Replace,
+}
+
+impl BackgroundMode {
+    pub fn as_shader_id(&self) -> u32 {
+        match self {
+            BackgroundMode::Off => 0,
+            BackgroundMode::Blur => 1,
+            BackgroundMode::Remove => 2,
+            BackgroundMode::Replace => 3,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            BackgroundMode::Off => "OFF",
+            BackgroundMode::Blur => "Blur",
+            BackgroundMode::Remove => "Remove",
+            BackgroundMode::Replace => "Replace",
+        }
+    }
+}
+
+/// Backdrop style used when `BackgroundMode::Remove` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundRemovalStyle {
+    StudioDark,
+    PureBlack,
+    ChromaGreen,
+    StudioLight,
+}
+
+impl BackgroundRemovalStyle {
+    pub fn as_shader_id(&self) -> u32 {
+        match self {
+            BackgroundRemovalStyle::StudioDark => 0,
+            BackgroundRemovalStyle::PureBlack => 1,
+            BackgroundRemovalStyle::ChromaGreen => 2,
+            BackgroundRemovalStyle::StudioLight => 3,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            BackgroundRemovalStyle::StudioDark => "Dark",
+            BackgroundRemovalStyle::PureBlack => "Black",
+            BackgroundRemovalStyle::ChromaGreen => "Green",
+            BackgroundRemovalStyle::StudioLight => "Light",
+        }
+    }
+}
+
+/// Active camera, background, 4K super-resolution, frame gen, color grading & AI settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StudioConfig {
@@ -138,22 +188,30 @@ pub struct StudioConfig {
     pub auto_level_horizon: bool,
     pub auto_frame_smoothing: f32,
 
+    // Studio Background Engine (Blur / Removal / Multi-Media Replacement)
+    pub bg_mode: BackgroundMode,
+    pub bg_removal_style: BackgroundRemovalStyle,
+    /// Aperture bokeh radius for Blur mode (also optional soft depth-of-field on Replace media).
+    pub bg_blur_strength: f32,
+    /// Guided hair-edge matte refinement & foreground edge color decontamination.
+    pub bg_edge_refine: f32,
+    /// Subtle studio ambient light wrap from replacement background onto silhouette fringe.
+    pub bg_light_wrap: f32,
+    /// True uses Apple Vision Accurate segmentation (ultra-fine hair); false uses Balanced (faster).
+    pub bg_ultra_quality: bool,
+    /// Path to active PNG, JPEG, WebP, animated GIF, or MP4/MOV video background.
+    pub bg_media_path: Option<String>,
+
     // 4K Cinema Super-Resolution & Sensor ISP
     pub upscale_resolution: UpscaleResolution,
-    /// Skin-protected CAS lens acutance (0.0..1.0).
     pub upscale_sharpness: f32,
-    /// Motion-compensated temporal + YCbCr chroma sensor denoise (0.0..1.0).
     pub denoise_strength: f32,
-    /// Skin-tone protection against harsh sharpening (0.0..1.0).
     pub skin_protection: f32,
-    /// Subtle 4K cinema optical micro-texture (0.0..1.0).
     pub micro_grain: f32,
-    /// Gentle 35mm full-frame optical vignette (0.0..1.0).
     pub lens_vignette: f32,
 
     // Optical-Flow Frame Generation (30 -> 60 FPS)
     pub frame_gen_enabled: bool,
-    /// Occlusion anti-ghosting strictness (0.7 = Relaxed, 1.0 = Balanced, 1.4 = Strict).
     pub motion_sensitivity: f32,
 
     // Color Grading & Camera ISP
@@ -196,6 +254,14 @@ impl Default for StudioConfig {
             framing_preset: FramingPreset::Studio,
             auto_level_horizon: true,
             auto_frame_smoothing: 0.72,
+
+            bg_mode: BackgroundMode::Blur,
+            bg_removal_style: BackgroundRemovalStyle::StudioDark,
+            bg_blur_strength: 0.65,
+            bg_edge_refine: 0.80,
+            bg_light_wrap: 0.35,
+            bg_ultra_quality: false,
+            bg_media_path: None,
 
             upscale_resolution: UpscaleResolution::Uhd4K,
             upscale_sharpness: 0.68,
@@ -266,6 +332,8 @@ impl Default for ProfileStore {
                         eye_contact_strength: 1.25,
                         framing_preset: FramingPreset::Tight,
                         auto_frame_smoothing: 0.82,
+                        bg_mode: BackgroundMode::Blur,
+                        bg_blur_strength: 0.82,
                         upscale_resolution: UpscaleResolution::Uhd4K,
                         upscale_sharpness: 0.72,
                         micro_grain: 0.22,
@@ -279,18 +347,15 @@ impl Default for ProfileStore {
                     },
                 },
                 StudioProfile {
-                    name: "Bright Keynote".to_string(),
+                    name: "Virtual Green Screen".to_string(),
                     builtin: true,
                     config: StudioConfig {
-                        eye_contact_enabled: true,
-                        framing_preset: FramingPreset::Studio,
-                        upscale_resolution: UpscaleResolution::Uhd4K,
-                        lens_vignette: 0.06,
-                        color_preset: ColorPreset::CrispClean,
-                        exposure_ev: 0.18,
-                        contrast: 0.08,
-                        shadows: 0.24,
-                        vibrance: 0.15,
+                        bg_mode: BackgroundMode::Remove,
+                        bg_removal_style: BackgroundRemovalStyle::ChromaGreen,
+                        bg_edge_refine: 0.88,
+                        bg_light_wrap: 0.0,
+                        lens_vignette: 0.0,
+                        micro_grain: 0.0,
                         ..StudioConfig::default()
                     },
                 },
@@ -301,6 +366,7 @@ impl Default for ProfileStore {
                         eye_contact_enabled: false,
                         face_tracking_enabled: false,
                         auto_level_horizon: false,
+                        bg_mode: BackgroundMode::Off,
                         upscale_resolution: UpscaleResolution::Native,
                         upscale_sharpness: 0.0,
                         denoise_strength: 0.0,
@@ -438,6 +504,7 @@ mod tests {
         assert!(cfg.eye_contact_enabled);
         assert!(cfg.mirror_camera);
         assert_eq!(cfg.upscale_resolution, UpscaleResolution::Uhd4K);
+        assert_eq!(cfg.bg_mode, BackgroundMode::Blur);
         assert!(cfg.frame_gen_enabled);
     }
 }

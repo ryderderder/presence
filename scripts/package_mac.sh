@@ -15,7 +15,10 @@ else
 fi
 
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/models" "$APP_DIR/Contents/Resources/luts"
+mkdir -p "$APP_DIR/Contents/MacOS" \
+         "$APP_DIR/Contents/Resources/models" \
+         "$APP_DIR/Contents/Resources/luts" \
+         "$APP_DIR/Contents/Resources/backgrounds"
 
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Presence"
 
@@ -26,6 +29,10 @@ fi
 
 if [ -d "$ROOT_DIR/assets/luts" ]; then
     cp -f "$ROOT_DIR/assets/luts/"*.cube "$APP_DIR/Contents/Resources/luts/" 2>/dev/null || true
+fi
+
+if [ -d "$ROOT_DIR/assets/backgrounds" ]; then
+    cp -f "$ROOT_DIR/assets/backgrounds/"* "$APP_DIR/Contents/Resources/backgrounds/" 2>/dev/null || true
 fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
@@ -40,9 +47,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key>
     <string>dev.presence.studio</string>
     <key>CFBundleVersion</key>
-    <string>0.3.0</string>
+    <string>0.4.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.3.0</string>
+    <string>0.4.0</string>
     <key>CFBundleExecutable</key>
     <string>Presence</string>
     <key>CFBundlePackageType</key>
@@ -52,7 +59,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSCameraUsageDescription</key>
-    <string>Presence uses your camera locally for real-time 4K upscaling, 60 FPS frame generation, color grading, face tracking, and eye contact.</string>
+    <string>Presence uses your camera locally for real-time background replacement, 4K upscaling, 60 FPS frame generation, color grading, face tracking, and eye contact.</string>
 </dict>
 </plist>
 PLIST

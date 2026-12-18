@@ -33,11 +33,14 @@ typedef struct {
     float pitch_deg;
     float roll_deg;
     float ai_ms;
+    float seg_ms;
 } PresenceFaceData;
 
 typedef struct {
     uint32_t width;
     uint32_t height;
+    uint32_t mask_width;
+    uint32_t mask_height;
     uint64_t frame_seq;
     float capture_ms;
     float source_fps;
@@ -69,6 +72,12 @@ static double now_ms(void) {
 @property (nonatomic, strong) dispatch_queue_t visionQueue;
 @property (nonatomic, strong) NSLock *frameLock;
 @property (nonatomic, strong) NSMutableData *latestBgra;
+@property (nonatomic, strong) NSMutableData *latestMask;
+@property (nonatomic, assign) uint32_t latestMaskW;
+@property (nonatomic, assign) uint32_t latestMaskH;
+@property (nonatomic, assign) BOOL segmentationEnabled;
+@property (nonatomic, assign) BOOL segmentationAccurate;
+@property (nonatomic, strong) VNGeneratePersonSegmentationRequest *segRequest;
 @property (nonatomic, assign) PresenceFrameHeader latestHeader;
 @property (nonatomic, assign) PresenceFaceData latestFace;
 @property (nonatomic, assign) BOOL visionBusy;
@@ -86,6 +95,14 @@ static double now_ms(void) {
         _visionQueue = dispatch_queue_create("com.presence.vision", DISPATCH_QUEUE_SERIAL);
         _frameLock = [[NSLock alloc] init];
         _latestBgra = [NSMutableData data];
+        _latestMask = [NSMutableData data];
+        _latestMaskW = 0;
+        _latestMaskH = 0;
+        _segmentationEnabled = NO;
+        _segmentationAccurate = NO;
+        _segRequest = [[VNGeneratePersonSegmentationRequest alloc] init];
+        _segRequest.qualityLevel = VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+        _segRequest.outputPixelFormat = kCVPixelFormatType_OneComponent8;
         memset(&_latestHeader, 0, sizeof(_latestHeader));
         memset(&_latestFace, 0, sizeof(_latestFace));
         _visionBusy = NO;
@@ -178,7 +195,6 @@ static double now_ms(void) {
 
         AVCaptureSession *session = [[AVCaptureSession alloc] init];
         [session beginConfiguration];
-        // Prefer highest native resolution (1080p -> 720p) for maximum optical detail before 4K upscaling
         if ([session canSetSessionPreset:AVCaptureSessionPreset1920x1080]) {
             session.sessionPreset = AVCaptureSessionPreset1920x1080;
         } else if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
@@ -243,6 +259,13 @@ static double now_ms(void) {
     });
 }
 
+- (void)setSegmentation:(BOOL)enabled accurate:(BOOL)accurate {
+    [self.frameLock lock];
+    self.segmentationEnabled = enabled;
+    self.segmentationAccurate = accurate;
+    [self.frameLock unlock];
+}
+
 - (void)stop {
     dispatch_async(self.captureQueue, ^{
         if (self.session) {
@@ -305,10 +328,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (!imageBuffer) return;
 
     BOOL shouldRunVision = NO;
+    BOOL doSeg = NO;
+    BOOL doAccurate = NO;
     [self.frameLock lock];
     if (!self.visionBusy) {
         self.visionBusy = YES;
         shouldRunVision = YES;
+        doSeg = self.segmentationEnabled;
+        doAccurate = self.segmentationAccurate;
     }
     [self.frameLock unlock];
 
@@ -316,26 +343,70 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         CVPixelBufferRetain(imageBuffer);
         dispatch_async(self.visionQueue, ^{
             double aiStart = now_ms();
-            VNDetectFaceLandmarksRequest *request = [[VNDetectFaceLandmarksRequest alloc] init];
-            request.revision = VNDetectFaceLandmarksRequestRevision3;
-            request.constellation = VNRequestFaceLandmarksConstellation76Points;
+            VNDetectFaceLandmarksRequest *faceReq = [[VNDetectFaceLandmarksRequest alloc] init];
+            faceReq.revision = VNDetectFaceLandmarksRequestRevision3;
+            faceReq.constellation = VNRequestFaceLandmarksConstellation76Points;
 
             VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
                 initWithCVPixelBuffer:imageBuffer
                           orientation:kCGImagePropertyOrientationUp
                               options:@{}];
+
             NSError *err = nil;
-            [handler performRequests:@[request] error:&err];
+            [handler performRequests:@[faceReq] error:&err];
+            float faceMs = (float)(now_ms() - aiStart);
+
+            // Optional Apple Neural Engine Person Segmentation (continuous 8-bit hair alpha matte)
+            float segMs = 0.0f;
+            NSMutableData *newMask = nil;
+            uint32_t newMaskW = 0;
+            uint32_t newMaskH = 0;
+
+            if (doSeg) {
+                double segStart = now_ms();
+                self.segRequest.qualityLevel = doAccurate
+                    ? VNGeneratePersonSegmentationRequestQualityLevelAccurate
+                    : VNGeneratePersonSegmentationRequestQualityLevelBalanced;
+                NSError *segErr = nil;
+                [handler performRequests:@[self.segRequest] error:&segErr];
+                segMs = (float)(now_ms() - segStart);
+
+                VNPixelBufferObservation *segObs = self.segRequest.results.firstObject;
+                if (!segErr && segObs && segObs.pixelBuffer) {
+                    CVPixelBufferRef maskBuf = segObs.pixelBuffer;
+                    CVPixelBufferLockBaseAddress(maskBuf, kCVPixelBufferLock_ReadOnly);
+                    size_t mw = CVPixelBufferGetWidth(maskBuf);
+                    size_t mh = CVPixelBufferGetHeight(maskBuf);
+                    size_t mbpr = CVPixelBufferGetBytesPerRow(maskBuf);
+                    uint8_t *mbase = (uint8_t *)CVPixelBufferGetBaseAddress(maskBuf);
+                    if (mbase && mw > 0 && mh > 0) {
+                        newMask = [NSMutableData dataWithLength:mw * mh];
+                        uint8_t *mdst = (uint8_t *)newMask.mutableBytes;
+                        if (mbpr == mw) {
+                            memcpy(mdst, mbase, mw * mh);
+                        } else {
+                            for (size_t y = 0; y < mh; y++) {
+                                memcpy(mdst + y * mw, mbase + y * mbpr, mw);
+                            }
+                        }
+                        newMaskW = (uint32_t)mw;
+                        newMaskH = (uint32_t)mh;
+                    }
+                    CVPixelBufferUnlockBaseAddress(maskBuf, kCVPixelBufferLock_ReadOnly);
+                }
+            }
+
             CVPixelBufferRelease(imageBuffer);
 
             PresenceFaceData fd;
             memset(&fd, 0, sizeof(fd));
-            fd.ai_ms = (float)(now_ms() - aiStart);
+            fd.ai_ms = faceMs;
+            fd.seg_ms = segMs;
 
-            if (!err && request.results.count > 0) {
-                VNFaceObservation *obs = request.results.firstObject;
+            if (!err && faceReq.results.count > 0) {
+                VNFaceObservation *obs = faceReq.results.firstObject;
                 CGFloat bestArea = obs.boundingBox.size.width * obs.boundingBox.size.height;
-                for (VNFaceObservation *cand in request.results) {
+                for (VNFaceObservation *cand in faceReq.results) {
                     CGFloat area = cand.boundingBox.size.width * cand.boundingBox.size.height;
                     if (area > bestArea) {
                         obs = cand;
@@ -365,6 +436,11 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
             [self.frameLock lock];
             self.latestFace = fd;
+            if (newMask && newMaskW > 0 && newMaskH > 0) {
+                self.latestMask = newMask;
+                self.latestMaskW = newMaskW;
+                self.latestMaskH = newMaskH;
+            }
             self.visionBusy = NO;
             [self.frameLock unlock];
         });
@@ -394,6 +470,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         PresenceFrameHeader h = self.latestHeader;
         h.width = (uint32_t)width;
         h.height = (uint32_t)height;
+        h.mask_width = self.latestMaskW;
+        h.mask_height = self.latestMaskH;
         h.frame_seq += 1;
         h.capture_ms = (float)(now_ms() - t0);
         h.source_fps = self.smoothedSourceFps;
@@ -456,10 +534,18 @@ void presence_camera_set_hardware(bool lock_exposure, bool lock_wb) {
     }
 }
 
+void presence_camera_set_segmentation(bool enabled, bool accurate) {
+    @autoreleasepool {
+        [shared_controller() setSegmentation:enabled accurate:accurate];
+    }
+}
+
 bool presence_camera_poll_frame(uint64_t last_seq,
                                 PresenceFrameHeader *out_header,
                                 uint8_t *out_buffer,
-                                uint32_t buffer_capacity) {
+                                uint32_t buffer_capacity,
+                                uint8_t *out_mask,
+                                uint32_t mask_capacity) {
     @autoreleasepool {
         PresenceCaptureController *ctrl = shared_controller();
         [ctrl.frameLock lock];
@@ -467,14 +553,21 @@ bool presence_camera_poll_frame(uint64_t last_seq,
         if (h.permission_status == 0) {
             h.permission_status = [ctrl currentPermissionStatus];
         }
-        *out_header = h;
         bool has_new = (h.frame_seq > last_seq && h.width > 0 && h.height > 0);
         uint32_t needed = h.width * h.height * 4;
         if (has_new && out_buffer && buffer_capacity >= needed && ctrl.latestBgra.length >= needed) {
             memcpy(out_buffer, ctrl.latestBgra.bytes, needed);
+            uint32_t mask_needed = h.mask_width * h.mask_height;
+            if (mask_needed > 0 && out_mask && mask_capacity >= mask_needed && ctrl.latestMask.length >= mask_needed) {
+                memcpy(out_mask, ctrl.latestMask.bytes, mask_needed);
+            } else {
+                h.mask_width = 0;
+                h.mask_height = 0;
+            }
         } else {
             has_new = false;
         }
+        *out_header = h;
         [ctrl.frameLock unlock];
         return has_new;
     }
