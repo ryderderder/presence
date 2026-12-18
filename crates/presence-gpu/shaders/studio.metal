@@ -576,28 +576,32 @@ kernel void dslr_bokeh_background(
         return;
     }
 
-    // Golden angle Vogel spiral for true circular optical aperture disc (32 taps)
+    // Golden-angle Vogel spiral with per-pixel Interleaved Gradient Noise (IGN) phase rotation
+    // (48 taps): eliminates concentric stepping rings on crisp bookshelves for creamy f/1.4 bokeh!
     constexpr float GOLDEN_ANGLE = 2.39996323;
     float aspect = float(bw) / max(float(bh), 1.0);
-    float radius = (0.008 + 0.042 * p.bg_blur_strength);
+    float radius = (0.008 + 0.040 * p.bg_blur_strength);
     float2 r_uv = float2(radius / aspect, radius);
+    float ign = fract(52.9829189 * fract(dot(float2(gid), float2(0.06711056, 0.00583715))));
+    float rot_phase = ign * 6.2831853;
 
     float3 acc = float3(0.0);
     float w_sum = 0.0;
 
-    for (int i = 0; i < 32; i++) {
-        float fi = (float(i) + 0.5) / 32.0;
+    for (int i = 0; i < 48; i++) {
+        float fi = (float(i) + 0.5) / 48.0;
         float r = sqrt(fi);
-        float theta = float(i) * GOLDEN_ANGLE;
+        float theta = float(i) * GOLDEN_ANGLE + rot_phase;
         float2 off = float2(cos(theta), sin(theta)) * (r * r_uv);
 
         float4 samp = clean_tex.sample(s, uv + off);
         // Strictly reject foreground person pixels from bleeding halos into the blurred background!
-        float bg_weight = clamp(1.0 - samp.a * 1.15, 0.0, 1.0);
-        // Optical specular highlight bloom turns background lamps into glowing DSLR bokeh discs!
+        float bg_weight = clamp(1.0 - samp.a * 1.18, 0.0, 1.0);
+        // Gentle optical disc rolloff + specular highlight bokeh bloom
+        float disc_w = 1.0 - 0.15 * r * r;
         float hi = max(luma(samp.rgb) - 0.68, 0.0);
-        float bokeh_boost = 1.0 + hi * hi * 8.5 * p.bg_blur_strength;
-        float wt = bg_weight * bokeh_boost;
+        float bokeh_boost = 1.0 + hi * hi * 7.5 * p.bg_blur_strength;
+        float wt = bg_weight * disc_w * bokeh_boost;
 
         acc += samp.rgb * wt;
         w_sum += wt;

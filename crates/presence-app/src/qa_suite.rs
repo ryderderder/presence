@@ -1,0 +1,338 @@
+use crate::pack_vrm_vertices;
+use image::{RgbaImage, imageops::FilterType};
+use presence_ai::{
+    BoundingBox, FaceTrackingResult, ReferenceLookStats, StudioProcessor,
+};
+use presence_gpu::{MetalStudioEngine, MetalStudioParams};
+use presence_pipeline::{
+    AvatarMode, BackgroundMode, BackgroundRemovalStyle, CreativeFilter,
+    HairColorPreset, PipCorner, StudioConfig, VideoFrame, WardrobePreset,
+};
+use std::path::Path;
+use std::time::Instant;
+
+fn save_bgra_png(path: &Path, w: u32, h: u32, bgra: &[u8]) {
+    let mut rgba = bgra.to_vec();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    let img = RgbaImage::from_raw(w, h, rgba).expect("valid dimensions");
+    img.save(path).expect("save QA png");
+}
+
+fn load_bgra_1080p(path: &Path) -> (u32, u32, Vec<u8>) {
+    let img = image::open(path).expect("load QA image");
+    let resized = img.resize_exact(1920, 1080, FilterType::Lanczos3).to_rgba8();
+    let mut bgra = resized.into_raw();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    (1920, 1080, bgra)
+}
+
+#[test]
+#[ignore]
+fn visual_qa_full_render_suite() {
+    let out_dir = std::path::PathBuf::from(
+        std::env::var("PRESENCE_QA_OUT_DIR").unwrap_or_else(|_| "target/qa_renders".to_string()),
+    );
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let raw_path = std::path::PathBuf::from(
+        std::env::var("PRESENCE_QA_RAW_IMAGE")
+            .expect("Set PRESENCE_QA_RAW_IMAGE=/path/to/portrait.jpg to run visual QA"),
+    );
+    let ref_path = std::path::PathBuf::from(
+        std::env::var("PRESENCE_QA_REF_IMAGE").unwrap_or_else(|_| raw_path.to_string_lossy().into_owned()),
+    );
+    let bg_studio_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/backgrounds/Warm_Architect_Studio.png");
+
+    let (w, h, raw_bgra) = load_bgra_1080p(&raw_path);
+    let (ref_name, ref_stats) = ReferenceLookStats::analyze_image_file(&ref_path).expect("ref look");
+    println!("Reference look '{ref_name}': {:?}", ref_stats);
+
+    let bg_img = image::open(&bg_studio_path).expect("studio bg").to_rgba8();
+    let (bg_w, bg_h) = bg_img.dimensions();
+    let mut bg_bgra = bg_img.into_raw();
+    for px in bg_bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+
+    let mut proc = StudioProcessor::new();
+    let mut gpu = MetalStudioEngine::new().expect("Metal GPU init");
+    gpu.upload_background_media(&bg_bgra, bg_w, bg_h);
+    gpu.set_lower_third("Alex Rivera", "Presence 4K Studio");
+
+    // Approximate face bounding box (matching Apple Vision detection on this portrait: center-top head)
+    let face = FaceTrackingResult {
+        face_detected: true,
+        face_bounds: BoundingBox {
+            x: 0.40,
+            y: 0.14,
+            width: 0.21,
+            height: 0.46,
+        },
+        yaw_deg: 0.0,
+        pitch_deg: -6.0,
+        roll_deg: 0.0,
+        ..Default::default()
+    };
+
+    let frame = VideoFrame {
+        width: w,
+        height: h,
+        data: raw_bgra.clone(),
+        captured_at: Instant::now(),
+    };
+
+    // Run 6 warmup iterations so RVM recurrent memory & eye fade converge cleanly to 1.0!
+    let mut ai_cfg = StudioConfig::default();
+    ai_cfg.eye_contact_enabled = true;
+    ai_cfg.eye_contact_strength = 1.15;
+    ai_cfg.eye_vertical_lift = 0.20;
+    ai_cfg.bg_mode = BackgroundMode::Blur;
+    ai_cfg.hair_style = HairColorPreset::AuburnCopper; // triggers BiSeNet 19-class parsing
+
+    let mut ai_out = proc.process_camera_stage(&frame, &face, &ai_cfg);
+    for _ in 0..8 {
+        ai_out = proc.process_camera_stage(&frame, &face, &ai_cfg);
+    }
+
+    let fg = ai_out.face_geom;
+    println!(
+        "Detected 478-pt FaceGeom: valid={} center=({:.3},{:.3}) r=({:.3},{:.3}) irisR=({:.3},{:.3}) irisL=({:.3},{:.3}) chin=({:.3},{:.3}) mouth_open={:.3}",
+        fg.valid, fg.face_cx, fg.face_cy, fg.face_rx, fg.face_ry,
+        fg.iris_r_x, fg.iris_r_y, fg.iris_l_x, fg.iris_l_y, fg.chin_x, fg.chin_y, fg.mouth_open
+    );
+    println!(
+        "Eye Contact active_gaze_ang={:?}, eye_offset={:?}",
+        ai_out.telemetry.active_gaze_ang, ai_out.telemetry.last_eye_offset_norm
+    );
+
+    // Save debug masks (RVM matte + BiSeNet RGB semantic masks)
+    if let Some((mw, mh, ref m)) = ai_out.rvm_mask {
+        let mut vis = vec![0u8; (mw * mh * 4) as usize];
+        for (i, &a) in m.iter().enumerate() {
+            vis[i * 4] = a;
+            vis[i * 4 + 1] = a;
+            vis[i * 4 + 2] = a;
+            vis[i * 4 + 3] = 255;
+        }
+        save_bgra_png(&out_dir.join("00_debug_rvm_matte.png"), mw, mh, &vis);
+        gpu.push_person_mask(m, mw, mh);
+    }
+    if let Some(ref fm) = ai_out.face_masks {
+        let mut vis = fm.rgba.clone();
+        // RGBA -> BGRA with opaque alpha for visualization (R=Skin, G=Hair, B=Clothes)
+        for px in vis.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        save_bgra_png(&out_dir.join("00_debug_bisenet_rgb.png"), fm.width, fm.height, &vis);
+        gpu.push_face_parsing_masks(&fm.rgba, fm.width, fm.height);
+    }
+
+    // Save Eye Contact HUD + Before/After close-up crop of eyes!
+    let mut hud_cfg = ai_cfg.clone();
+    hud_cfg.show_tracking_hud = true;
+    let hud_out = proc.process_camera_stage(&frame, &face, &hud_cfg);
+    save_bgra_png(&out_dir.join("01_eye_contact_hud.png"), w, h, &hud_out.eye_bgra);
+
+    // Side-by-side 2x crop around the eyes: LEFT = Raw, RIGHT = DeepWarp Eye Contact!
+    {
+        let x0 = 700usize;
+        let y0 = 260usize;
+        let cw = 520usize;
+        let ch = 220usize;
+        let mut cmp = vec![0u8; (cw * 2) * ch * 4];
+        for y in 0..ch {
+            for x in 0..cw {
+                let si = ((y0 + y) * w as usize + (x0 + x)) * 4;
+                let di_l = (y * (cw * 2) + x) * 4;
+                let di_r = (y * (cw * 2) + cw + x) * 4;
+                cmp[di_l..di_l + 4].copy_from_slice(&raw_bgra[si..si + 4]);
+                cmp[di_r..di_r + 4].copy_from_slice(&ai_out.eye_bgra[si..si + 4]);
+            }
+        }
+        save_bgra_png(&out_dir.join("01_eyes_closeup_raw_vs_deepwarp.png"), (cw * 2) as u32, ch as u32, &cmp);
+    }
+
+    gpu.push_source_frame(&ai_out.eye_bgra, None, &raw_bgra, w, h, false);
+    gpu.push_pip_frame(&bg_bgra, bg_w, bg_h);
+
+    let base_params = || -> MetalStudioParams {
+        MetalStudioParams {
+            src_w: w,
+            src_h: h,
+            out_w: 3840,
+            out_h: 2160,
+            preview_w: 1280,
+            preview_h: 720,
+            interp_alpha: 1.0,
+            frame_gen_active: 0,
+            denoise_strength: 0.35,
+            upscale_sharpness: 0.65,
+            skin_protection: 0.85,
+            micro_grain: 0.12,
+            lens_vignette: 0.16,
+            face_cx: fg.face_cx,
+            face_cy: fg.face_cy,
+            face_valid: u32::from(fg.valid),
+            face_rx: fg.face_rx,
+            face_ry: fg.face_ry,
+            nose_x: fg.nose_x,
+            nose_y: fg.nose_y,
+            chin_x: fg.chin_x,
+            chin_y: fg.chin_y,
+            mouth_l_x: fg.mouth_l_x,
+            mouth_l_y: fg.mouth_l_y,
+            mouth_r_x: fg.mouth_r_x,
+            mouth_r_y: fg.mouth_r_y,
+            mouth_open: fg.mouth_open,
+            iris_r_x: fg.iris_r_x,
+            iris_r_y: fg.iris_r_y,
+            iris_r_rad: fg.iris_r_rad,
+            iris_l_x: fg.iris_l_x,
+            iris_l_y: fg.iris_l_y,
+            iris_l_rad: fg.iris_l_rad,
+            eye_r_open: fg.eye_r_open,
+            eye_l_open: fg.eye_l_open,
+            gaze_x: fg.gaze_x,
+            gaze_y: fg.gaze_y,
+            brow_lift: fg.brow_lift,
+            head_yaw: fg.yaw_deg,
+            head_pitch: fg.pitch_deg,
+            head_roll: fg.roll_deg,
+            ..Default::default()
+        }
+    };
+
+    // 2. DSLR Bokeh + MetalFX 4K + Natural Grade
+    {
+        let mut p = base_params();
+        p.bg_mode = BackgroundMode::Blur.as_shader_id();
+        p.bg_blur_strength = 0.72;
+        p.bg_edge_refine = 0.80;
+        p.exposure_ev = 0.12;
+        p.contrast = 0.12;
+        p.vibrance = 0.15;
+        let (img, ms) = gpu.render_preview(p);
+        println!("QA 02 DSLR Bokeh 4K MetalFX: {ms:.2}ms");
+        save_bgra_png(&out_dir.join("02_bg_dslr_bokeh.png"), 1280, 720, &img);
+    }
+
+    // 3. Background Media Replacement (Warm Architect Studio) + Edge Despill + Light Wrap
+    {
+        let mut p = base_params();
+        p.bg_mode = BackgroundMode::Replace.as_shader_id();
+        p.bg_blur_strength = 0.25;
+        p.bg_edge_refine = 0.85;
+        p.bg_light_wrap = 0.45;
+        let (img, ms) = gpu.render_preview(p);
+        println!("QA 03 Media Replace 4K: {ms:.2}ms");
+        save_bgra_png(&out_dir.join("03_bg_replace_studio.png"), 1280, 720, &img);
+    }
+
+    // 4. 3D Studio AI Relighting + Best-Day Reference Photo Look Transfer
+    {
+        let mut p = base_params();
+        p.bg_mode = BackgroundMode::Blur.as_shader_id();
+        p.bg_blur_strength = 0.65;
+        p.relight_enabled = 1;
+        p.relight_key_intensity = 0.65;
+        p.relight_key_azimuth = 0.45;
+        p.relight_key_warmth = 0.35;
+        p.relight_rim_intensity = 0.55;
+        p.relight_catchlights = 0.75;
+        p.relight_fill_shadows = 0.45;
+        p.grooming_enabled = 1;
+        p.ref_look_active = 1;
+        p.ref_look_strength = 0.75;
+        p.ref_skin_r = ref_stats.skin_mean_rgb[0];
+        p.ref_skin_g = ref_stats.skin_mean_rgb[1];
+        p.ref_skin_b = ref_stats.skin_mean_rgb[2];
+        p.ref_target_luma = ref_stats.target_luma;
+        p.ref_key_azimuth = ref_stats.key_azimuth;
+        p.ref_warmth_bias = ref_stats.warmth_bias;
+        p.ref_sat_scale = ref_stats.sat_scale;
+        let (img, ms) = gpu.render_preview(p);
+        println!("QA 04 Relight + Reference Look: {ms:.2}ms");
+        save_bgra_png(&out_dir.join("04_relight_reference_look.png"), 1280, 720, &img);
+    }
+
+    // 5. Grooming: Skin Polish + Clean-Shaven + Jaw Sculpt + Resting Smile + Teeth/Eye Brighten
+    {
+        let mut p = base_params();
+        p.bg_mode = BackgroundMode::Blur.as_shader_id();
+        p.bg_blur_strength = 0.55;
+        p.grooming_enabled = 1;
+        p.skin_smooth = 0.65;
+        p.jaw_sculpt = 0.55;
+        p.clean_shaven = 0.85;
+        p.smile_assist = 0.75;
+        p.teeth_eye_brighten = 0.60;
+        let (img, ms) = gpu.render_preview(p);
+        println!("QA 05 Grooming/Shave/Smile/Sculpt: {ms:.2}ms");
+        save_bgra_png(&out_dir.join("05_grooming_shave_smile.png"), 1280, 720, &img);
+    }
+
+    // 6. BiSeNet Hair Color (Auburn Copper) + Virtual Wardrobe (Charcoal Suit)
+    {
+        let mut p = base_params();
+        p.bg_mode = BackgroundMode::Blur.as_shader_id();
+        p.bg_blur_strength = 0.55;
+        p.hair_style = HairColorPreset::AuburnCopper.as_shader_id();
+        p.hair_intensity = 0.80;
+        p.wardrobe_style = WardrobePreset::CharcoalSuit.as_shader_id();
+        p.wardrobe_intensity = 0.90;
+        let (img, ms) = gpu.render_preview(p);
+        println!("QA 06 Hair + Virtual Wardrobe: {ms:.2}ms");
+        save_bgra_png(&out_dir.join("06_hair_and_wardrobe.png"), 1280, 720, &img);
+    }
+
+    // 7A. 3D Tracked Studio Glasses + Lower-Third + PiP
+    {
+        let mut p = base_params();
+        p.bg_mode = BackgroundMode::Blur.as_shader_id();
+        p.creative_filter = CreativeFilter::StudioGlasses.as_shader_id();
+        p.lower_third_enabled = 1;
+        p.pip_enabled = 1;
+        p.pip_corner = PipCorner::BottomRight.as_shader_id();
+        p.pip_scale = 0.25;
+        let (img, ms) = gpu.render_preview(p);
+        println!("QA 07 Glasses + Lower-Third + PiP: {ms:.2}ms");
+        save_bgra_png(&out_dir.join("07_glasses_lowerthird_pip.png"), 1280, 720, &img);
+    }
+
+    // 7B. Depth-Ordered Neon Halo
+    {
+        let mut p = base_params();
+        p.bg_mode = BackgroundMode::Remove.as_shader_id();
+        p.bg_removal_style = BackgroundRemovalStyle::StudioDark.as_shader_id();
+        p.creative_filter = CreativeFilter::NeonHalo.as_shader_id();
+        let (img, _) = gpu.render_preview(p);
+        save_bgra_png(&out_dir.join("08_neon_halo_dark.png"), 1280, 720, &img);
+    }
+
+    // 8. Live 3D VTuber Avatars (Anime Cel + Studio Sculpt + Cyber Droid)
+    for (fname, mode) in [
+        ("09_vtuber_anime.png", AvatarMode::AnimeCel),
+        ("10_vtuber_sculpt.png", AvatarMode::StudioSculpt),
+        ("11_vtuber_cyber.png", AvatarMode::CyberDroid),
+    ] {
+        let mut p = base_params();
+        p.bg_mode = BackgroundMode::Replace.as_shader_id();
+        p.bg_blur_strength = 0.45;
+        p.avatar_mode = mode.as_shader_id();
+        p.head_yaw = 12.0;
+        p.head_pitch = -4.0;
+        p.head_roll = 5.0;
+        p.mouth_open = 0.35;
+        let (img, ms) = gpu.render_preview(p);
+        println!("QA {fname}: {ms:.2}ms");
+        save_bgra_png(&out_dir.join(fname), 1280, 720, &img);
+    }
+
+    let _ = pack_vrm_vertices(&[]);
+}

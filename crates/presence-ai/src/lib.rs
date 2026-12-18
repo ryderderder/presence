@@ -309,13 +309,20 @@ impl StudioProcessor {
         let rvm = &mut self.rvm;
         let face_parsing = &mut self.face_parsing;
 
+        let rvm_face_anchor = face.face_detected.then_some([
+            face.face_bounds.x + face.face_bounds.width * 0.5,
+            face.face_bounds.y + face.face_bounds.height * 0.48,
+        ]);
+
         let (eye_res, extra_res, rvm_res, parse_res) = std::thread::scope(|s| {
             let rvm_handle = s.spawn(move || {
                 if !run_rvm {
                     return (None, 0.0f32);
                 }
                 let t = StageTimer::start();
-                let mask = rvm.as_mut().and_then(|engine| engine.segment_frame(frame).ok());
+                let mask = rvm
+                    .as_mut()
+                    .and_then(|engine| engine.segment_frame(frame, rvm_face_anchor).ok());
                 (mask, t.elapsed_ms())
             });
 
@@ -465,79 +472,68 @@ fn run_eye_contact_pipeline(
             * (1.0 - smoothstep(face.yaw_deg.abs(), 24.0, 42.0));
         let blink_r = smoothstep(er.ear, 0.13, 0.22);
         let blink_l = smoothstep(el.ear, 0.13, 0.22);
+        let blink_both = blink_r.min(blink_l);
+        let gate = config.eye_contact_strength * yaw_fade * effect_fade;
 
-        let target_r = [
-            er.center.x + config.eye_horizontal_bias * er.eye_w,
-            er.center.y - config.eye_vertical_lift * er.eye_w,
-        ];
-        let target_l = [
-            el.center.x + config.eye_horizontal_bias * el.eye_w,
-            el.center.y - config.eye_vertical_lift * el.eye_w,
-        ];
+        // Normalized iris offsets relative to eye socket centers
+        let ox_r = (er.iris.x - er.center.x) / er.eye_w.max(1.0);
+        let ox_l = (el.iris.x - el.center.x) / el.eye_w.max(1.0);
+        let oy_r = (er.iris.y - er.center.y) / er.eye_w.max(1.0);
+        let oy_l = (el.iris.y - el.center.y) / el.eye_w.max(1.0);
+        let mean_ox = (ox_r + ox_l) * 0.5;
+        let mean_oy = (oy_r + oy_l) * 0.5;
 
-        let raw_dr = [
-            (target_r[0] - er.iris.x)
-                * config.eye_contact_strength
-                * blink_r
-                * yaw_fade
-                * effect_fade,
-            (target_r[1] - er.iris.y)
-                * config.eye_contact_strength
-                * blink_r
-                * yaw_fade
-                * effect_fade,
-        ];
-        let raw_dl = [
-            (target_l[0] - el.iris.x)
-                * config.eye_contact_strength
-                * blink_l
-                * yaw_fade
-                * effect_fade,
-            (target_l[1] - el.iris.y)
-                * config.eye_contact_strength
-                * blink_l
-                * yaw_fade
-                * effect_fade,
-        ];
+        // Horizontal: soft deadzone (±0.075 eye_w ≈ ±4.5px) prevents natural kappa-angle / socket
+        // asymmetry from yanking straight-ahead eyes sideways while still correcting real off-axis glances!
+        let err_x = mean_ox - config.eye_horizontal_bias;
+        let dead_x = soft_deadzone(err_x, 0.075);
 
-        let sm_r = filter_r.filter(raw_dr, dt);
-        let sm_l = filter_l.filter(raw_dl, dt);
+        // Vertical: calibrated directly to DeepWarp's photorealistic optical manifold (+6°..+13.5°):
+        // combines webcam-above-screen vertical lift + live downward/upward iris deflection.
+        let dead_y = soft_deadzone(mean_oy, 0.025);
+        let target_ang_v = (config.eye_vertical_lift * 62.0 + dead_y * 82.0) * gate * blink_both;
+        let target_ang_h = (-dead_x * 68.0) * gate * blink_both;
+
+        // Smooth both optical angles with One-Euro filter (jitter-free when still, instant on glance)
+        let sm_ang = filter_r.filter([target_ang_v, target_ang_h], dt);
+        let _ = filter_l.filter([target_ang_v, target_ang_h], dt);
+
+        let mut ang_v = 13.5 * (sm_ang[0] / 13.5).tanh();
+        let mut ang_h = 10.5 * (sm_ang[1] / 10.5).tanh();
+        // Combined radial magnitude cap keeps DeepWarp strictly inside its artifact-free regime
+        let mag = ang_v.hypot(ang_h);
+        if mag > 14.2 {
+            let s = 14.2 / mag;
+            ang_v *= s;
+            ang_h *= s;
+        }
+        active_gaze_ang = (ang_v, ang_h);
+
+        let hud_target = |eye: &EyeGeometry| -> [f32; 2] {
+            let max_dy = (eye.lower_mid.y - eye.upper_mid.y).max(4.0) * 0.42;
+            [
+                (eye.iris.x + ang_h * eye.eye_w * 0.008)
+                    .clamp(eye.corner_left.x + 4.0, eye.corner_right.x - 4.0),
+                (eye.iris.y - ang_v * eye.eye_w * 0.008)
+                    .clamp(eye.upper_mid.y + 1.5, eye.center.y + max_dy),
+            ]
+        };
+        let target_r = hud_target(er);
+        let target_l = hud_target(el);
 
         if let Some(neural_eng) = neural.as_mut() {
-            let (vr, hr) = neural_eng.displacement_to_angles(true, sm_r[0], sm_r[1], er.eye_len);
-            let (vl, hl) = neural_eng.displacement_to_angles(false, sm_l[0], sm_l[1], el.eye_len);
-
-            let mut ang_v = (vr + vl) * 0.5;
-            let mut ang_h = (hr + hl) * 0.5;
-            ang_v = 14.0 * (ang_v / 14.0).tanh();
-            ang_h = 18.0 * (ang_h / 18.0).tanh();
-            active_gaze_ang = (ang_v, ang_h);
-
-            if ang_v.abs() + ang_h.abs() >= 0.55 {
-                let blend = effect_fade * yaw_fade * blink_r.min(blink_l);
+            if ang_v.abs() + ang_h.abs() >= 0.45 {
+                let blend = effect_fade * yaw_fade * blink_both;
                 let _ = neural_eng.correct_eye(&mut out_buf, w, h, er, ang_v, ang_h, blend);
                 let _ = neural_eng.correct_eye(&mut out_buf, w, h, el, ang_v, ang_h, blend);
             }
         } else {
-            let mean_dx = (sm_r[0] / er.eye_w + sm_l[0] / el.eye_w) * 0.5;
-            let mean_dy = (sm_r[1] / er.eye_w + sm_l[1] / el.eye_w) * 0.5;
-            apply_rigid_iris(
-                &mut out_buf,
-                w,
-                h,
-                er,
-                [mean_dx * er.eye_w, mean_dy * er.eye_w],
-                1.0,
-            );
-            apply_rigid_iris(
-                &mut out_buf,
-                w,
-                h,
-                el,
-                [mean_dx * el.eye_w, mean_dy * el.eye_w],
-                1.0,
-            );
-            active_gaze_ang = (mean_dy * -45.0, mean_dx * 45.0);
+            let px_dx_r = ang_h * er.eye_w * 0.008;
+            let px_dy_r = -ang_v * er.eye_w * 0.008;
+            let px_dx_l = ang_h * el.eye_w * 0.008;
+            let px_dy_l = -ang_v * el.eye_w * 0.008;
+            apply_rigid_iris(&mut out_buf, w, h, er, [px_dx_r, px_dy_r], 1.0);
+            apply_rigid_iris(&mut out_buf, w, h, el, [px_dx_l, px_dy_l], 1.0);
         }
 
         if config.show_tracking_hud {
@@ -556,6 +552,19 @@ fn run_eye_contact_pipeline(
     }
 
     (out_buf, gaze_timer.elapsed_ms(), active_gaze_ang, face_geom)
+}
+
+#[inline]
+fn soft_deadzone(v: f32, dz: f32) -> f32 {
+    let a = v.abs();
+    if a <= dz {
+        0.0
+    } else {
+        let excess = a - dz;
+        let ramp = (excess / dz.max(1e-4)).clamp(0.0, 1.0);
+        let smooth = ramp * ramp * (3.0 - 2.0 * ramp);
+        v.signum() * excess * smooth
+    }
 }
 
 fn extract_ordered_eyes(

@@ -1,5 +1,7 @@
 mod broadcast;
 mod media;
+#[cfg(test)]
+mod qa_suite;
 mod studio_drawers;
 mod ui;
 mod worker;
@@ -1338,7 +1340,7 @@ impl Render for PresenceApp {
                             .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(0x262b3b)))
                             .child(dock_pill(
                                 "dock-split",
-                                "Before / After",
+                                "Split",
                                 cfg.show_before_after,
                                 false,
                                 cx.listener(|this, _, _, cx| {
@@ -1359,23 +1361,8 @@ impl Render for PresenceApp {
                                 }),
                             ))
                             .child(dock_pill(
-                                "dock-hud",
-                                "HUD",
-                                cfg.show_tracking_hud,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.show_tracking_hud = !this.config.show_tracking_hud;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(dock_pill(
                                 "dock-mirror",
-                                if cfg.mirror_camera {
-                                    "Mirror: ON"
-                                } else {
-                                    "Mirror"
-                                },
+                                "Mirror",
                                 cfg.mirror_camera,
                                 false,
                                 cx.listener(|this, _, _, cx| {
@@ -2628,6 +2615,31 @@ impl Render for PresenceApp {
                         )
                         .child(
                             div()
+                                .id("eye-hud-toggle")
+                                .px_2p5()
+                                .py(px(6.0))
+                                .rounded_md()
+                                .bg(if cfg.show_tracking_hud {
+                                    theme::accent()
+                                } else {
+                                    theme::bg_pill()
+                                })
+                                .hover(|s| s.bg(theme::bg_pill_hover()))
+                                .text_color(if cfg.show_tracking_hud {
+                                    rgb(0xffffff)
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.show_tracking_hud = !this.config.show_tracking_hud;
+                                    this.mark_changed();
+                                    cx.notify();
+                                }))
+                                .child("HUD"),
+                        )
+                        .child(
+                            div()
                                 .id("reset-cal")
                                 .px_3()
                                 .py(px(6.0))
@@ -3019,7 +3031,9 @@ impl Render for PresenceApp {
 }
 
 fn main() {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .init();
 
     Application::new().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1320.0), px(820.0)), cx);

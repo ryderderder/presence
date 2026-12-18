@@ -340,11 +340,11 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
         _vrmDepthState = [_device newDepthStencilStateWithDescriptor:dsd];
     }
 
-    // Allocate 960x540 3D VTuber avatar render target + depth buffer
-    _avatarTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, 960, 540,
+    // Allocate 1280x720 HD 3D VTuber avatar render target + depth buffer (upscaled to 4K by MetalFX!)
+    _avatarTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, 1280, 720,
                             MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget,
                             MTLResourceStorageModePrivate);
-    _avatarDepthTex = make_tex2d(_device, MTLPixelFormatDepth32Float, 960, 540,
+    _avatarDepthTex = make_tex2d(_device, MTLPixelFormatDepth32Float, 1280, 720,
                                  MTLTextureUsageRenderTarget,
                                  MTLResourceStorageModePrivate);
 
@@ -567,22 +567,16 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     [NSGraphicsContext restoreGraphicsState];
     CGContextRelease(cg);
 
-    // Flip vertically so row 0 is top edge for Metal UV
-    NSMutableData *flipped = [NSMutableData dataWithLength:buf.length];
-    const uint8_t *src = (const uint8_t *)buf.bytes;
-    uint8_t *dst = (uint8_t *)flipped.mutableBytes;
+    // CGBitmapContext row 0 is already the top edge in memory (y=h-1 maps to row 0),
+    // so uploading buf.bytes directly renders upright in Metal UV space!
     size_t rowBytes = (size_t)w * 4;
-    for (uint32_t y = 0; y < h; y++) {
-        memcpy(dst + y * rowBytes, src + (h - 1 - y) * rowBytes, rowBytes);
-    }
-
     if (!_lowerThirdTex || _lowerThirdTex.width != w || _lowerThirdTex.height != h) {
         _lowerThirdTex = make_tex2d(_device, MTLPixelFormatBGRA8Unorm, w, h,
                                     MTLTextureUsageShaderRead, MTLResourceStorageModeShared);
     }
     [_lowerThirdTex replaceRegion:MTLRegionMake2D(0, 0, w, h)
                       mipmapLevel:0
-                        withBytes:flipped.bytes
+                        withBytes:buf.bytes
                       bytesPerRow:rowBytes];
     _hasLowerThird = YES;
 }

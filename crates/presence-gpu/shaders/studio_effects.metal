@@ -72,7 +72,8 @@ kernel void studio_face_sculpt_and_style(
                 float2 ml = float2(p.mouth_l_x, p.mouth_l_y);
                 float2 mr = float2(p.mouth_r_x, p.mouth_r_y);
                 float mw = max(length((mr - ml) * float2(aspect, 1.0)), 0.03);
-                float rad = mw * 0.38;
+                // Wider soft radius lifts mouth corners & cheek apples together for a warm natural smile
+                float rad = mw * 0.48;
 
                 float2 dl = (uv - ml) * float2(aspect, 1.0);
                 float2 dr = (uv - mr) * float2(aspect, 1.0);
@@ -80,8 +81,8 @@ kernel void studio_face_sculpt_and_style(
                 float wr = exp(-dot(dr, dr) / max(rad * rad, 1e-4));
 
                 // Sample slightly lower & inward so mouth corners gently lift upward and slightly wider
-                sample_uv.y += (wl + wr) * eff_smile * (mw * 0.105);
-                sample_uv.x += (wl - wr) * eff_smile * (mw * 0.035) / aspect;
+                sample_uv.y += (wl + wr) * eff_smile * (mw * 0.145);
+                sample_uv.x += (wl - wr) * eff_smile * (mw * 0.045) / aspect;
             }
         }
     }
@@ -122,34 +123,50 @@ kernel void studio_face_sculpt_and_style(
         c = mix(c, polished, clamp(skin_sem * p.skin_smooth * 0.85, 0.0, 0.85));
     }
 
-    // 3. Clean-Shaven / Beard Shadow Softening (lower face + upper lip zone)
+    // 3. Clean-Shaven / Beard Shadow Softening (lower cheeks, jaw, chin & upper lip zone)
     if (p.grooming_enabled != 0u && p.clean_shaven > 0.02 && p.face_valid != 0u) {
         float2 mouth_c = 0.5 * (float2(p.mouth_l_x, p.mouth_l_y) + float2(p.mouth_r_x, p.mouth_r_y));
         float2 chin_p = float2(p.chin_x, p.chin_y);
-        float2 beard_c = mix(mouth_c, chin_p, 0.42);
-        float2 b_rel = (sample_uv - beard_c) / float2(max(p.face_rx * 0.78, 0.04), max(p.face_ry * 0.44, 0.03));
-        float beard_zone = exp(-dot(b_rel, b_rel) * 1.8) * smoothstep(-0.25, 0.15, sample_uv.y - (mouth_c.y - p.face_ry * 0.14));
-        // Protect lips and inner mouth!
-        float lip_guard = 1.0 - smoothstep(0.30, 0.65, sem.a);
-        float zone_w = clamp(beard_zone * lip_guard * fg_alpha * p.clean_shaven, 0.0, 1.0);
+        float2 beard_c = mix(mouth_c, chin_p, 0.44);
+        float2 b_rel = (sample_uv - beard_c) / float2(max(p.face_rx * 0.92, 0.04), max(p.face_ry * 0.52, 0.03));
+        float beard_zone = exp(-dot(b_rel, b_rel) * 1.45)
+            * smoothstep(-0.08, 0.16, sample_uv.y - (mouth_c.y - p.face_ry * 0.18));
+        // Strictly protect lips/mouth interior AND nose tip
+        float2 nose_d = (sample_uv - float2(p.nose_x, p.nose_y + p.face_ry * 0.12)) /
+                        float2(max(p.face_rx * 0.28, 0.02), max(p.face_ry * 0.22, 0.02));
+        float nose_guard = smoothstep(0.55, 1.15, length(nose_d));
+        float lip_guard = 1.0 - smoothstep(0.24, 0.55, sem.a);
+        // Restrict strictly to skin pixels so dark hoodies/collars below chin never turn beige
+        float skin_gate = (p.has_face_parsing != 0u) ? smoothstep(0.15, 0.55, sem.r) : fg_alpha;
+        float zone_w = clamp(beard_zone * lip_guard * nose_guard * skin_gate * fg_alpha * p.clean_shaven, 0.0, 1.0);
         if (zone_w > 0.02) {
             // Sample clean upper-cheek reference skin tone (average both cheeks)
-            float2 ch_l = clamp(float2(p.face_cx - p.face_rx * 0.46, p.face_cy - p.face_ry * 0.05), float2(0.0), float2(1.0));
-            float2 ch_r = clamp(float2(p.face_cx + p.face_rx * 0.46, p.face_cy - p.face_ry * 0.05), float2(0.0), float2(1.0));
+            float2 ch_l = clamp(float2(p.face_cx - p.face_rx * 0.44, p.face_cy - p.face_ry * 0.06), float2(0.0), float2(1.0));
+            float2 ch_r = clamp(float2(p.face_cx + p.face_rx * 0.44, p.face_cy - p.face_ry * 0.06), float2(0.0), float2(1.0));
             float3 cheek_ref = 0.5 * (clean_tex.sample(s, ch_l).rgb + clean_tex.sample(s, ch_r).rgb);
 
-            // Detect darker/cooler stubble pixels relative to cheek tone
+            // Multi-radius blur dissolves dark stubble speckles while preserving macro 3D chin lighting
+            float3 smooth_nb = (
+                clean_tex.sample(s, sample_uv + float2( inv_src.x * 4.0, 0.0)).rgb +
+                clean_tex.sample(s, sample_uv + float2(-inv_src.x * 4.0, 0.0)).rgb +
+                clean_tex.sample(s, sample_uv + float2(0.0,  inv_src.y * 4.0)).rgb +
+                clean_tex.sample(s, sample_uv + float2(0.0, -inv_src.y * 4.0)).rgb +
+                clean_tex.sample(s, sample_uv + float2( inv_src.x * 7.5,  inv_src.y * 5.0)).rgb +
+                clean_tex.sample(s, sample_uv + float2(-inv_src.x * 7.5,  inv_src.y * 5.0)).rgb +
+                clean_tex.sample(s, sample_uv + float2( inv_src.x * 7.5, -inv_src.y * 5.0)).rgb +
+                clean_tex.sample(s, sample_uv + float2(-inv_src.x * 7.5, -inv_src.y * 5.0)).rgb
+            ) * 0.125;
+
             float y_c = luma(c);
-            float y_ref = max(luma(cheek_ref), 0.15);
-            float dark_stubble = smoothstep(0.0, 0.35, (y_ref - y_c) / y_ref);
-            float3 smooth_nb = 0.25 * (
-                clean_tex.sample(s, sample_uv + float2( inv_src.x * 2.5, 0.0)).rgb +
-                clean_tex.sample(s, sample_uv + float2(-inv_src.x * 2.5, 0.0)).rgb +
-                clean_tex.sample(s, sample_uv + float2(0.0,  inv_src.y * 2.5)).rgb +
-                clean_tex.sample(s, sample_uv + float2(0.0, -inv_src.y * 2.5)).rgb
-            );
-            float3 shaved = mix(smooth_nb, cheek_ref * clamp(y_c / y_ref * 0.55 + 0.50, 0.68, 1.08), 0.42 + 0.40 * dark_stubble);
-            c = mix(c, clamp(shaved, 0.0, 1.0), zone_w * 0.78);
+            float y_sm = luma(smooth_nb);
+            float y_ref = max(luma(cheek_ref), 0.18);
+            // Measure cool/dark blue-grey stubble shadow relative to warm cheek complexion
+            float dark_stubble = smoothstep(0.02, 0.36, (y_ref - y_c) / y_ref);
+            float macro_shade = clamp((y_sm / y_ref) * 0.52 + 0.52, 0.64, 1.04);
+            float3 warm_clean_skin = cheek_ref * macro_shade;
+            // Neutralize grey/blue stubble follicles cleanly toward warm cheek skin tone
+            float3 shaved = mix(smooth_nb, warm_clean_skin, 0.58 + 0.34 * dark_stubble);
+            c = mix(c, clamp(shaved, 0.0, 1.0), clamp(zone_w * (0.68 + 0.26 * dark_stubble), 0.0, 0.92));
         }
     }
 
@@ -179,16 +196,22 @@ kernel void studio_face_sculpt_and_style(
         float ref_luma = max(luma(ref_skin), 0.18);
         float cur_luma = max(luma(c), 0.06);
 
-        // Skin-specific warmth & complexion matching
+        // Skin-specific warmth & complexion matching (soft highlight shoulder prevents forehead blowout)
         if (skin_sem > 0.05) {
-            float3 ratio = clamp(ref_skin / max(float3(0.70, 0.56, 0.47), float3(0.1)), float3(0.78), float3(1.25));
-            float luma_gain = clamp(mix(1.0, ref_luma / max(cur_luma, 0.24), 0.28), 0.85, 1.22);
-            float3 matched_skin = clamp(c * ratio * luma_gain, 0.0, 1.0);
-            c = mix(c, matched_skin, skin_sem * str * 0.65);
+            float3 ratio = clamp(ref_skin / max(float3(0.70, 0.56, 0.47), float3(0.1)), float3(0.80), float3(1.18));
+            float luma_gain = clamp(mix(1.0, ref_luma / max(cur_luma, 0.28), 0.22), 0.88, 1.12);
+            float3 target_skin = c * ratio * luma_gain;
+            float3 headroom = max(float3(1.0) - c, float3(0.0));
+            float3 delta = target_skin - c;
+            float3 soft_delta = select(delta, delta * smoothstep(0.0, 0.38, headroom), delta > float3(0.0));
+            float3 matched_skin = clamp(c + soft_delta, 0.0, 1.0);
+            c = mix(c, matched_skin, skin_sem * str * 0.62);
         }
-        // Scene-wide warmth & saturation tone harmonize
-        float3 warm_mul = float3(1.0 + p.ref_warmth_bias * 0.25 * str, 1.0, 1.0 - p.ref_warmth_bias * 0.25 * str);
-        c = clamp(c * warm_mul, 0.0, 1.0);
+        // Scene-wide warmth & saturation tone harmonize (headroom-safe)
+        float3 warm_mul = float3(1.0 + p.ref_warmth_bias * 0.20 * str, 1.0, 1.0 - p.ref_warmth_bias * 0.20 * str);
+        float3 w_delta = c * (warm_mul - 1.0);
+        float3 w_head = max(float3(1.0) - c, float3(0.0));
+        c = clamp(c + select(w_delta, w_delta * smoothstep(0.0, 0.30, w_head), w_delta > float3(0.0)), 0.0, 1.0);
         float yg = luma(c);
         c = clamp(mix(float3(yg), c, mix(1.0, p.ref_sat_scale, str * 0.55)), 0.0, 1.0);
     }
@@ -203,7 +226,7 @@ kernel void studio_face_sculpt_and_style(
         c = mix(c, dyed, clamp(hair_sem * p.hair_intensity * 0.88, 0.0, 0.90));
     }
 
-    // 7. Virtual Wardrobe Transform (BiSeNet class 16 cloth mask — turns messy shirts into studio attire)
+    // 7. Virtual Wardrobe Transform (BiSeNet class 16 cloth mask — pure studio attire with zero original hue bleed)
     if (p.wardrobe_style != 0u && cloth_sem > 0.04 && p.wardrobe_intensity > 0.02) {
         float3 target_w = wardrobe_target_color(p.wardrobe_style);
         float cy = luma(c);
@@ -214,9 +237,11 @@ kernel void studio_face_sculpt_and_style(
             luma(clean_tex.sample(s, sample_uv + float2(0.0,  inv_src.y * 5.0)).rgb) +
             luma(clean_tex.sample(s, sample_uv + float2(0.0, -inv_src.y * 5.0)).rgb)
         );
-        float shading = clamp(mix(cy, fold_y, 0.65) * 1.25 + 0.18, 0.22, 1.25);
+        float shading = clamp(mix(cy, fold_y, 0.62) * 1.28 + 0.16, 0.20, 1.25);
         float3 styled_cloth = clamp(target_w * shading, 0.0, 1.0);
-        c = mix(c, styled_cloth, clamp(cloth_sem * p.wardrobe_intensity * 0.92, 0.0, 0.94));
+        // Strictly exclude facial skin pixels at the jawline while fully replacing garment chroma
+        float cloth_solid = smoothstep(0.24, 0.58, cloth_sem) * (1.0 - smoothstep(0.18, 0.45, skin_sem));
+        c = mix(c, styled_cloth, clamp(cloth_solid * p.wardrobe_intensity, 0.0, 1.0));
     }
 
     // 8. 3D Studio AI Relighting (Face-Normal Key Light, Under-Eye Fill, RVM Rim Backlight, Eye Catchlights)
@@ -247,16 +272,20 @@ kernel void studio_face_sculpt_and_style(
                 1.0 + p.relight_key_warmth * 0.04,
                 1.0 - p.relight_key_warmth * 0.20
             );
-            float key_boost = p.relight_key_intensity * face_falloff * (0.14 + 0.42 * wrap_ndotl);
+            float key_boost = p.relight_key_intensity * face_falloff * (0.12 + 0.36 * wrap_ndotl);
+            // Soft filmic highlight compression keeps forehead/cheek highlights creamy & never blown out!
+            float3 headroom = max(float3(1.0) - c, float3(0.0));
+            float3 soft_shoulder = 0.18 + 0.82 * smoothstep(0.0, 0.48, headroom);
+            float3 key_add = c * (key_boost * key_tint) * soft_shoulder;
             // Gentle shadow side sculpting adds dimensional 3D studio depth
-            float shadow_side = (1.0 - ndotl) * p.relight_key_intensity * face_falloff * 0.10;
-            c = clamp(c * (1.0 + key_boost * key_tint - shadow_side), 0.0, 1.0);
+            float shadow_side = (1.0 - ndotl) * p.relight_key_intensity * face_falloff * 0.12;
+            c = clamp(c + key_add - c * shadow_side, 0.0, 1.0);
 
             // Soft Under-Eye & Shadow Fill Lift
             if (p.relight_fill_shadows > 0.02) {
                 float y_cur = luma(c);
-                float dark_m = pow(1.0 - clamp(y_cur, 0.0, 1.0), 2.0) * face_falloff;
-                c = clamp(c * (1.0 + p.relight_fill_shadows * 0.55 * dark_m), 0.0, 1.0);
+                float dark_m = pow(1.0 - clamp(y_cur, 0.0, 1.0), 2.2) * face_falloff;
+                c = clamp(c + c * (p.relight_fill_shadows * 0.48 * dark_m), 0.0, 1.0);
             }
 
             // DSLR Softbox Iris Specular Catchlights (makes eyes sparkle on camera!)
@@ -289,9 +318,10 @@ kernel void studio_face_sculpt_and_style(
 }
 
 // ============================================================================
-// KERNEL 1C: Real-Time 60 FPS 3D SDF Raymarched Studio VTuber Avatar
+// KERNEL 1C: High-Craft 60 FPS 3D SDF Raymarched Studio VTuber Avatars
 // Styles: 1 = Anime Cel VTuber, 2 = 3D Studio Sculpt, 3 = Cyber Droid
-// Driven live by 478-pt head yaw/pitch/roll, gaze_x/y, left/right blink, mouth_open & brow_lift!
+// Anatomical bust proportions, sculpted collar/hoodie, swept layered hair,
+// recessed multi-layered irises + eyelashes + dual catchlights, live lip-sync!
 // ============================================================================
 inline float sd_sphere(float3 p, float r) { return length(p) - r; }
 inline float sd_ellipsoid(float3 p, float3 r) {
@@ -304,108 +334,187 @@ inline float sd_capsule(float3 p, float3 a, float3 b, float r) {
     float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
     return length(pa - ba * h) - r;
 }
+inline float sd_round_box(float3 p, float3 b, float r) {
+    float3 q = abs(p) - b;
+    return length(max(q, float3(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0) - r;
+}
+inline float sd_torus(float3 p, float2 t) {
+    float2 q = float2(length(p.xz) - t.x, p.y);
+    return length(q) - t.y;
+}
 inline float smin(float a, float b, float k) {
     float h = max(k - abs(a - b), 0.0) / k;
     return min(a, b) - h * h * k * 0.25;
+}
+inline float smax(float a, float b, float k) {
+    return -smin(-a, -b, k);
+}
+inline float sd_segment_2d(float2 p, float2 a, float2 b) {
+    float2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
+    return length(pa - ba * h);
 }
 
 inline float3 rot_y(float3 p, float a) { float c = cos(a), s = sin(a); return float3(c*p.x + s*p.z, p.y, -s*p.x + c*p.z); }
 inline float3 rot_x(float3 p, float a) { float c = cos(a), s = sin(a); return float3(p.x, c*p.y - s*p.z, s*p.y + c*p.z); }
 inline float3 rot_z(float3 p, float a) { float c = cos(a), s = sin(a); return float3(c*p.x - s*p.y, s*p.x + c*p.y, p.z); }
 
-// Returns (distance, material_id): 1=skin/head, 2=hair/visor, 3=shirt/body, 4=eye_sclera, 5=iris, 6=mouth/accent
+inline float3 vtuber_head_local(float3 wp, constant StudioParams& p, float breath) {
+    float yaw = clamp(p.head_yaw, -36.0, 36.0) * 0.0174533 * (p.mirror_camera != 0u ? -1.0 : 1.0);
+    float pitch = clamp(p.head_pitch, -24.0, 24.0) * 0.0174533;
+    float roll = clamp(p.head_roll, -26.0, 26.0) * 0.0174533 * (p.mirror_camera != 0u ? -1.0 : 1.0);
+    float3 hp = wp - float3(0.0, 0.17 + breath, 0.0);
+    return rot_z(rot_x(rot_y(hp, -yaw), pitch), -roll);
+}
+
+// Returns (distance, material_id):
+// 1=skin/helmet, 2=hair/visor_glass, 3=hoodie/armor_body, 4=collar/accent_trim, 5=inner_shirt/chest_glow, 6=earcup/accent
 inline float2 map_vtuber_scene(float3 wp, constant StudioParams& p, uint style) {
-    // Gentle breathing bob
-    float breath = sin(float(p.frame_counter) * 0.045) * 0.012;
+    float breath = sin(float(p.frame_counter) * 0.042) * 0.010;
+    float yaw = clamp(p.head_yaw, -36.0, 36.0) * 0.0174533 * (p.mirror_camera != 0u ? -1.0 : 1.0);
 
-    // Shoulders & Studio Torso (stationary base with subtle sway)
-    float3 bp = wp - float3(0.0, -0.68 + breath, 0.04);
-    float d_torso = sd_ellipsoid(bp, float3(0.56, 0.42, 0.26));
-    float d_neck = sd_capsule(wp - float3(0.0, -0.24 + breath, 0.02), float3(0.0, -0.14, 0.0), float3(0.0, 0.10, 0.0), 0.115);
+    // 1. Sleek Anatomical Studio Bust: Smooth Sloped Shoulders + Tailored Hoodie/Jacket Collar
+    float3 bp = wp - float3(0.0, breath, -0.02);
+    float3 sbp = float3(abs(bp.x), bp.y, bp.z);
+    // Continuous sculpted upper-torso flowing smoothly into sloped shoulders & arms
+    float shoulder_drop = 0.20 * smoothstep(0.12, 0.62, sbp.x);
+    float3 sh_p = float3(bp.x, bp.y + shoulder_drop, bp.z);
+    float d_torso_core = sd_ellipsoid(sh_p - float3(0.0, -0.74, -0.02), float3(0.68, 0.56, 0.28));
+    float d_lower_body = sd_round_box(bp - float3(0.0, -1.08, -0.02), float3(0.49, 0.46, 0.18), 0.14);
+    float d_torso = smin(d_torso_core, d_lower_body, 0.18);
 
-    // Head space rotated smoothly by user's real 3D head pose!
-    float yaw = clamp(p.head_yaw, -38.0, 38.0) * 0.0174533 * (p.mirror_camera != 0u ? -1.0 : 1.0);
-    float pitch = clamp(p.head_pitch, -26.0, 26.0) * 0.0174533;
-    float roll = clamp(p.head_roll, -28.0, 28.0) * 0.0174533 * (p.mirror_camera != 0u ? -1.0 : 1.0);
+    // Tailored Hoodie / Jacket Collar Ring Blending Smoothly into Shoulders (zero protruding lump!)
+    float3 cp = bp - float3(0.0, -0.255, -0.015);
+    float d_collar_ring = sd_torus(cp, float2(0.155, 0.042));
+    float d_vcut = sd_ellipsoid(bp - float3(0.0, -0.28, 0.18), float3(0.105, 0.14, 0.14));
+    float d_collar = (style == 3u)
+        ? sd_torus(bp - float3(0.0, -0.24, -0.01), float2(0.148, 0.038))
+        : smax(d_collar_ring, -d_vcut, 0.018);
 
-    float3 hp = wp - float3(0.0, 0.12 + breath, 0.0);
-    hp = rot_z(rot_x(rot_y(hp, -yaw), pitch), -roll);
+    // Tapered Anatomical Neck (natural portrait length)
+    float d_neck = sd_capsule(bp, float3(0.0, -0.32, -0.01), float3(0.0, 0.02, 0.0), 0.098);
 
-    // Head sculpt (slightly stylized anime jaw vs rounded 3D sculpt vs sleek cyber helmet)
-    float d_cranium = sd_ellipsoid(hp - float3(0.0, 0.04, 0.0), float3(0.32, 0.36, 0.31));
-    float d_chin = sd_sphere(hp - float3(0.0, -0.20, 0.08), (style == 1u) ? 0.16 : 0.19);
-    float d_head = smin(d_cranium, d_chin, 0.12);
-    // Cute ears
-    float3 ep = float3(abs(hp.x), hp.y, hp.z);
-    d_head = smin(d_head, sd_ellipsoid(ep - float3(0.31, -0.02, -0.02), float3(0.055, 0.095, 0.045)), 0.03);
+    // 2. Sculpted Head in Live-Tracked 3D Pose Space
+    float3 hp = vtuber_head_local(wp, p, breath);
+    float3 shp = float3(abs(hp.x), hp.y, hp.z);
+
+    float d_head;
+    if (style == 3u) {
+        // Sleek aerodynamic Vision-Pro / Daft-Punk ceramic helmet silhouette
+        float d_cranium = sd_ellipsoid(hp - float3(0.0, 0.05, -0.01), float3(0.30, 0.33, 0.31));
+        float d_jaw = sd_ellipsoid(hp - float3(0.0, -0.14, 0.05), float3(0.21, 0.17, 0.24));
+        d_head = smin(d_cranium, d_jaw, 0.11);
+    } else {
+        // Graceful stylized portrait cranium + soft cheeks + delicate tapered chin
+        float d_cranium = sd_ellipsoid(hp - float3(0.0, 0.06, -0.02), float3(0.295, 0.325, 0.295));
+        float d_cheeks = sd_ellipsoid(shp - float3(0.11, -0.06, 0.08), float3(0.155, 0.145, 0.175));
+        float d_chin = sd_ellipsoid(hp - float3(0.0, -0.205, 0.105), (style == 1u) ? float3(0.105, 0.105, 0.125) : float3(0.125, 0.115, 0.135));
+        d_head = smin(smin(d_cranium, d_cheeks, 0.09), d_chin, 0.10);
+
+        // Delicate sculpted nose bridge & tip (subtle Pixar/Anime nose!)
+        float nose_z = (style == 1u) ? 0.275 : 0.285;
+        float d_nose = sd_capsule(hp, float3(0.0, 0.01, nose_z - 0.025), float3(0.0, -0.058, nose_z), (style == 1u) ? 0.018 : 0.026);
+        d_head = smin(d_head, d_nose, 0.032);
+
+        // Soft recessed eye-socket contours (gives genuine 3D orbital shadow!)
+        float d_socket = sd_ellipsoid(shp - float3(0.115, 0.018, 0.275), float3(0.072, 0.048, 0.045));
+        d_head = smax(d_head, -d_socket * 0.45, 0.045);
+
+        // Subtle sculpted ears
+        float d_ear = sd_ellipsoid(shp - float3(0.295, -0.03, -0.02), float3(0.042, 0.085, 0.042));
+        float d_ear_in = sd_sphere(shp - float3(0.315, -0.03, 0.005), 0.032);
+        d_ear = smax(d_ear, -d_ear_in, 0.015);
+        d_head = smin(d_head, d_ear, 0.02);
+    }
 
     float2 res = float2(d_torso, 3.0);
-    if (d_neck < res.x) res = float2(d_neck, (style == 3u) ? 3.0 : 1.0);
+    if (d_collar < res.x) res = float2(d_collar, 4.0);
+    if (d_neck < res.x) res = float2(d_neck, (style == 3u) ? 4.0 : 1.0);
     if (d_head < res.x) res = float2(d_head, 1.0);
 
-    // Hair cap & flowing side locks (for Anime & Studio Sculpt) or Cyber Headset Ears (for Cyber Droid)
+    // 3. Contoured Stylized Hair (AnimeCel / StudioSculpt) OR Flush Obsidian Visor + Headphones (CyberDroid)
     if (style != 3u) {
-        float sway = sin(float(p.frame_counter) * 0.05) * 0.015 + yaw * 0.06;
-        float d_hair_top = sd_ellipsoid(hp - float3(0.0, 0.11, -0.04), float3(0.355, 0.34, 0.34));
-        // Cut out face opening in front of hair cap
-        float d_face_cut = sd_ellipsoid(hp - float3(0.0, -0.04, 0.22), float3(0.27, 0.28, 0.22));
-        float d_hair = max(d_hair_top, -d_face_cut);
-        // Stylish bangs & side strands
-        float d_bangs = sd_capsule(hp, float3(-0.22, 0.24, 0.24), float3(0.02, 0.15, 0.30), 0.068);
-        float d_bangs2 = sd_capsule(hp, float3(0.22, 0.24, 0.23), float3(0.08, 0.16, 0.30), 0.062);
-        float d_side_l = sd_capsule(hp, float3(-0.32, 0.10, 0.02), float3(-0.34 + sway, -0.26, 0.05), 0.082);
-        float d_side_r = sd_capsule(hp, float3( 0.32, 0.10, 0.02), float3( 0.34 + sway, -0.26, 0.05), 0.082);
-        d_hair = smin(d_hair, min(min(d_bangs, d_bangs2), min(d_side_l, d_side_r)), 0.04);
-        if (d_hair < res.x) res = float2(d_hair, 2.0);
-    } else {
-        // Sleek Cyber Droid visor band & glowing antenna fins
-        float d_visor = sd_ellipsoid(hp - float3(0.0, 0.02, 0.14), float3(0.28, 0.11, 0.21));
-        float d_fin = sd_capsule(ep, float3(0.32, 0.02, -0.01), float3(0.39, 0.22, -0.05), 0.032);
-        if (d_visor < res.x) res = float2(d_visor, 2.0);
-        if (d_fin < res.x) res = float2(d_fin, 6.0);
-    }
+        // Subtle live strand sway from head motion
+        float sway = sin(float(p.frame_counter) * 0.045) * 0.008 - yaw * 0.04;
 
-    // Articulated Eyes + Live Blinks + Live Gaze Tracking!
-    float gx = clamp(p.gaze_x, -1.0, 1.0) * 0.032 * (p.mirror_camera != 0u ? -1.0 : 1.0);
-    float gy = clamp(-p.gaze_y, -1.0, 1.0) * 0.024;
-    for (int side = -1; side <= 1; side += 2) {
-        float open_e = (side < 0) ? clamp(p.eye_r_open, 0.08, 1.0) : clamp(p.eye_l_open, 0.08, 1.0);
-        float eye_h = mix(0.012, (style == 1u) ? 0.068 : 0.052, open_e);
-        float3 ec = float3(float(side) * 0.125, 0.025, 0.275);
-        float d_sclera = sd_ellipsoid(hp - ec, float3(0.064, eye_h, 0.042));
-        if (d_sclera < res.x) res = float2(d_sclera, 4.0);
+        // Volumetric scalp shell hugging the cranium with natural swept comb grooves (NO hotdog tubes!)
+        float3 hcap_p = hp - float3(0.0, 0.095, -0.045);
+        float d_crown = sd_ellipsoid(hcap_p, float3(0.322, 0.325, 0.330));
+        // Gentle sculpted hair sweep & layered volume grooves along the crown
+        float angle_h = atan2(hp.x, hp.z);
+        float strand_wave = sin(angle_h * 11.0 + hp.y * 9.0) * 0.0065 + sin(angle_h * 23.0 - hp.y * 5.0) * 0.003;
+        d_crown += strand_wave;
 
-        if (open_e > 0.22) {
-            float3 ic = ec + float3(gx, gy, 0.030);
-            float d_iris = sd_ellipsoid(hp - ic, float3(0.036, min(0.042, eye_h * 0.88), 0.022));
-            if (d_iris < res.x) res = float2(d_iris, 5.0);
+        // Carve clean face opening with asymmetric swept side-part fringe!
+        // Parting sits at x = -0.10; fringe sweeps gracefully from upper-left toward right temple!
+        float fringe_curve = 0.145 + 0.055 * smoothstep(-0.18, 0.24, hp.x)
+                           - 0.045 * exp(-pow((hp.x + 0.02) / 0.11, 2.0))
+                           - 0.038 * exp(-pow((hp.x - 0.14) / 0.09, 2.0))
+                           - 0.030 * exp(-pow((hp.x + 0.19) / 0.08, 2.0));
+        // Face cutout ellipsoid lowered cleanly below the sculpted fringe line
+        float face_cut_y = hp.y - (fringe_curve - 0.27);
+        float d_face_cut = sd_ellipsoid(float3(hp.x, face_cut_y, hp.z - 0.245), float3(0.268, 0.275, 0.225));
+        float d_hair = smax(d_crown, -d_face_cut, 0.022);
+
+        // Soft tapered cheek-framing side locks (narrow at bottom, seamlessly blended into temple!)
+        float taper = clamp((0.12 - hp.y) / 0.38, 0.0, 1.0);
+        float lock_r = mix(0.068, 0.024, taper * taper);
+        float d_lock_l = sd_capsule(hp, float3(-0.295, 0.11, 0.04), float3(-0.265 + sway, -0.22, 0.09), lock_r);
+        float d_lock_r = sd_capsule(hp, float3( 0.295, 0.11, 0.04), float3( 0.265 + sway, -0.22, 0.09), lock_r);
+
+        // Full back-hair volume framing neck behind the ears
+        float d_back_hair = sd_ellipsoid(hp - float3(sway * 0.4, -0.10, -0.18), float3(0.32, 0.27, 0.20));
+        d_hair = smin(d_hair, d_back_hair, 0.055);
+        d_hair = smin(d_hair, min(d_lock_l, d_lock_r), 0.038);
+
+        // StudioSculpt gets slightly cleaner shorter modern hairstyle; AnimeCel gets sleek layered silhouette
+        if (style == 2u) {
+            float d_trim = hp.y + 0.13 + abs(hp.x) * 0.12;
+            d_hair = smax(d_hair, -d_trim - 0.02, 0.04);
+            // Swept modern top quiff volume
+            float d_quiff = sd_ellipsoid(hp - float3(0.05, 0.31, 0.06), float3(0.24, 0.12, 0.23));
+            d_hair = smin(d_hair, d_quiff, 0.05);
         }
 
-        // Expressive Eyebrows driven by brow_lift
-        float by = 0.115 + p.brow_lift * 0.038;
-        float d_brow = sd_capsule(hp, float3(float(side)*0.075, by, 0.295), float3(float(side)*0.18, by - 0.012, 0.265), 0.014);
-        if (style != 3u && d_brow < res.x) res = float2(d_brow, 2.0);
+        if (d_hair < res.x) res = float2(d_hair, 2.0);
+    } else {
+        // CyberDroid: Recessed curved obsidian glass wrap-around faceplate visor!
+        float d_visor = sd_ellipsoid(hp - float3(0.0, 0.005, 0.115), float3(0.275, 0.135, 0.235));
+        // Trim visor cleanly to upper-mid face band
+        float d_vband = abs(hp.y - 0.005) - 0.115;
+        d_visor = smax(d_visor, d_vband, 0.025);
+        // Sleek flush circular studio ear-cup pods with thin cyan LED rim
+        float3 ec_p = float3(shp.x - 0.305, shp.y - 0.01, shp.z + 0.01);
+        float d_earcup = sd_ellipsoid(ec_p, float3(0.052, 0.112, 0.112));
+        float d_earring = sd_torus(float3(ec_p.y, ec_p.x - 0.025, ec_p.z), float2(0.072, 0.011));
+        if (d_visor < res.x) res = float2(d_visor, 2.0);
+        if (d_earcup < res.x) res = float2(d_earcup, 4.0);
+        if (d_earring < res.x) res = float2(d_earring, 6.0);
     }
-
-    // Lip-Synced Expressive Mouth driven by mouth_open (MAR) & smile_assist!
-    float m_open = clamp(p.mouth_open, 0.0, 1.0);
-    float m_h = mix(0.012, 0.072, m_open);
-    float m_w = mix(0.072, 0.056, m_open * 0.5) + p.smile_assist * 0.022;
-    float3 mc = float3(0.0, -0.145, 0.278);
-    float d_mouth = sd_ellipsoid(hp - mc, float3(m_w, m_h, 0.032));
-    if (d_mouth < res.x) res = float2(d_mouth, 6.0);
 
     return res;
 }
 
 inline float3 calc_vtuber_normal(float3 pos, constant StudioParams& p, uint style) {
-    float2 e = float2(0.0025, -0.0025);
+    float2 e = float2(0.0020, -0.0020);
     return normalize(
         e.xyy * map_vtuber_scene(pos + e.xyy, p, style).x +
         e.yyx * map_vtuber_scene(pos + e.yyx, p, style).x +
         e.yxy * map_vtuber_scene(pos + e.yxy, p, style).x +
         e.xxx * map_vtuber_scene(pos + e.xxx, p, style).x
     );
+}
+
+inline float calc_vtuber_ao(float3 pos, float3 nor, constant StudioParams& p, uint style) {
+    float occ = 0.0;
+    float sca = 1.0;
+    for (int i = 1; i <= 4; i++) {
+        float h = 0.03 * float(i);
+        float d = map_vtuber_scene(pos + nor * h, p, style).x;
+        occ += (h - d) * sca;
+        sca *= 0.65;
+    }
+    return clamp(1.0 - 2.4 * occ, 0.25, 1.0);
 }
 
 kernel void render_vtuber_avatar(
@@ -421,27 +530,28 @@ kernel void render_vtuber_avatar(
     float2 uv = (float2(gid) + 0.5) / float2(w, h);
     float2 ndc = float2((uv.x * 2.0 - 1.0) * aspect, 1.0 - uv.y * 2.0);
 
-    // Subtle pan tracking user's face position
-    float pan_x = (p.face_valid != 0u) ? ((p.mirror_camera != 0u ? (1.0 - p.face_cx) : p.face_cx) - 0.5) * 0.65 : 0.0;
-    float pan_y = (p.face_valid != 0u) ? (0.45 - p.face_cy) * 0.45 : 0.0;
+    float breath = sin(float(p.frame_counter) * 0.042) * 0.010;
+    float pan_x = (p.face_valid != 0u) ? ((p.mirror_camera != 0u ? (1.0 - p.face_cx) : p.face_cx) - 0.5) * 0.45 : 0.0;
+    float pan_y = (p.face_valid != 0u) ? (0.45 - p.face_cy) * 0.28 : 0.0;
 
-    float3 ro = float3(-pan_x, -pan_y, 2.05);
-    float3 rd = normalize(float3(ndc.x * 0.58, ndc.y * 0.58, -1.0));
+    // Portrait framing: head + broad shoulders anchored solidly to bottom edge of frame
+    float3 ro = float3(-pan_x, -pan_y - 0.02, 2.25);
+    float3 rd = normalize(float3(ndc.x * 0.48, ndc.y * 0.48, -1.0));
 
     float t = 0.0;
     float mat_id = 0.0;
     bool hit = false;
     uint style = p.avatar_mode;
 
-    for (int i = 0; i < 52; i++) {
+    for (int i = 0; i < 64; i++) {
         float3 pos = ro + rd * t;
         float2 d = map_vtuber_scene(pos, p, style);
-        if (d.x < 0.0025) {
+        if (d.x < 0.0018) {
             hit = true;
             mat_id = d.y;
             break;
         }
-        t += d.x * 0.92;
+        t += d.x * 0.88;
         if (t > 4.2) break;
     }
 
@@ -453,60 +563,253 @@ kernel void render_vtuber_avatar(
     float3 pos = ro + rd * t;
     float3 N = calc_vtuber_normal(pos, p, style);
     float3 V = -rd;
-    float3 L_key = normalize(float3(0.55 + p.relight_key_azimuth * 0.4, 0.65, 0.85));
-    float3 L_rim = normalize(float3(-0.75, 0.55, -0.55));
+    float ao = calc_vtuber_ao(pos, N, p, style);
+
+    float3 L_key = normalize(float3(0.45 + p.relight_key_azimuth * 0.45, 0.58, 0.82));
+    float3 L_fill = normalize(float3(-0.65, 0.15, 0.65));
+    float3 L_rim = normalize(float3(-0.60, 0.65, -0.58));
 
     float ndotl = max(dot(N, L_key), 0.0);
-    float rim = pow(1.0 - max(dot(N, V), 0.0), 2.8);
-    float spec = pow(max(dot(reflect(-L_key, N), V), 0.0), 24.0);
+    float fill_l = max(dot(N, L_fill), 0.0);
+    float rim = pow(1.0 - max(dot(N, V), 0.0), 3.0);
+    float3 H_half = normalize(L_key + V);
+    float spec = pow(max(dot(N, H_half), 0.0), 42.0);
 
-    float3 base_col = float3(0.96, 0.84, 0.77);
-    if (style == 1u) {
-        // Anime Cel VTuber Palette (vibrant indigo hair, crisp studio hoodie, glowing eyes)
-        if (mat_id == 1.0) base_col = float3(0.98, 0.85, 0.78);
-        else if (mat_id == 2.0) base_col = float3(0.28, 0.34, 0.82);
-        else if (mat_id == 3.0) base_col = float3(0.14, 0.16, 0.24);
-        else if (mat_id == 4.0) base_col = float3(0.98, 0.99, 1.0);
-        else if (mat_id == 5.0) base_col = float3(0.20, 0.55, 0.98);
-        else if (mat_id == 6.0) base_col = float3(0.84, 0.42, 0.48);
-    } else if (style == 2u) {
-        // 3D Studio Sculpt (warm Pixar/clay studio aesthetic)
-        if (mat_id == 1.0) base_col = float3(0.92, 0.76, 0.65);
-        else if (mat_id == 2.0) base_col = float3(0.20, 0.14, 0.11);
-        else if (mat_id == 3.0) base_col = float3(0.18, 0.22, 0.30);
-        else if (mat_id == 4.0) base_col = float3(0.97, 0.97, 0.96);
-        else if (mat_id == 5.0) base_col = float3(0.14, 0.24, 0.38);
-        else if (mat_id == 6.0) base_col = float3(0.76, 0.38, 0.36);
+    float3 hp = vtuber_head_local(pos, p, breath);
+    float3 col = float3(0.95);
+    bool emissive_override = false;
+
+    if (style == 1u || style == 2u) {
+        // Palette selection: Style 1 = Vibrant Anime Cel, Style 2 = Warm Pixar Studio Sculpt
+        float3 skin_base = (style == 1u) ? float3(0.99, 0.87, 0.80) : float3(0.93, 0.77, 0.67);
+        float3 skin_shad = (style == 1u) ? float3(0.86, 0.65, 0.62) : float3(0.72, 0.50, 0.44);
+        float3 hair_base = (style == 1u) ? float3(0.24, 0.30, 0.72) : float3(0.22, 0.15, 0.12);
+        float3 hair_hi   = (style == 1u) ? float3(0.56, 0.68, 1.00) : float3(0.46, 0.34, 0.27);
+        float3 coat_base = (style == 1u) ? float3(0.14, 0.16, 0.24) : float3(0.18, 0.24, 0.34);
+        float3 trim_base = (style == 1u) ? float3(0.22, 0.26, 0.42) : float3(0.13, 0.17, 0.25);
+        float3 tee_base  = (style == 1u) ? float3(0.93, 0.94, 0.97) : float3(0.90, 0.88, 0.85);
+
+        if (mat_id == 1.0) {
+            // Soft subsurface skin shading + warm studio shadow tint
+            float wrap = clamp((dot(N, L_key) + 0.35) / 1.35, 0.0, 1.0);
+            float cel = (style == 1u) ? smoothstep(0.26, 0.42, wrap) : wrap;
+            // Chin cast shadow onto neck!
+            float neck_cast = smoothstep(-0.30, -0.10, pos.y) * smoothstep(0.04, -0.08, pos.y);
+            float3 s_col = mix(skin_shad, skin_base, mix(0.32, 1.0, cel) * ao);
+            s_col *= (1.0 - 0.18 * neck_cast);
+
+            // Soft rosy cheekbone blush on front of face
+            if (hp.z > 0.12) {
+                float2 bl_l = (hp.xy - float2(-0.145, -0.055)) / float2(0.085, 0.045);
+                float2 bl_r = (hp.xy - float2( 0.145, -0.055)) / float2(0.085, 0.045);
+                float blush = max(exp(-dot(bl_l, bl_l) * 1.4), exp(-dot(bl_r, bl_r) * 1.4));
+                s_col = mix(s_col, float3(0.96, 0.62, 0.60), blush * ((style == 1u) ? 0.24 : 0.16));
+
+                // ---- SUB-PIXEL CRISP ANALYTICAL EYES + LASHES + MULTI-LAYERED IRIS ----
+                float gx = clamp(p.gaze_x, -1.0, 1.0) * 0.020 * (p.mirror_camera != 0u ? -1.0 : 1.0);
+                float gy = clamp(-p.gaze_y, -1.0, 1.0) * 0.014;
+                for (int side = -1; side <= 1; side += 2) {
+                    float fs = float(side);
+                    float open_e = (side < 0) ? clamp(p.eye_r_open, 0.05, 1.0) : clamp(p.eye_l_open, 0.05, 1.0);
+                    float2 ec = float2(fs * 0.115, 0.015);
+                    float2 ep = hp.xy - ec;
+                    // Mirror x per side so outer wing curves upward nicely on both eyes
+                    float2 el = float2(ep.x * fs, ep.y);
+
+                    float eye_w = (style == 1u) ? 0.068 : 0.058;
+                    float eye_h = mix(0.004, (style == 1u) ? 0.056 : 0.040, open_e);
+                    // Almond curve: gentle arch upward at top, flatter lower lid
+                    float xn = el.x / eye_w;
+                    float upper_y = eye_h * (1.0 - 0.78 * xn * xn) + 0.008 * xn;
+                    float lower_y = -eye_h * 0.72 * (1.0 - 0.85 * xn * xn);
+
+                    // Open sclera mask
+                    float in_x = 1.0 - smoothstep(0.92, 1.04, abs(xn));
+                    float in_eye = in_x * smoothstep(lower_y - 0.004, lower_y + 0.004, el.y)
+                                       * (1.0 - smoothstep(upper_y - 0.004, upper_y + 0.004, el.y));
+
+                    if (in_eye > 0.01 && open_e > 0.14) {
+                        // Subtle upper-lid shadow gradient across top of sclera
+                        float lid_shad = smoothstep(upper_y, upper_y - 0.028, el.y);
+                        float3 eye_col = mix(float3(0.78, 0.82, 0.90), float3(0.98, 0.99, 1.0), lid_shad);
+
+                        // Multi-layered detailed iris & pupil
+                        float2 ip = ep - float2(gx, gy);
+                        float ir_rad = (style == 1u) ? 0.040 : 0.031;
+                        float ir_d = length(ip * float2(1.08, 0.95));
+                        float in_iris = 1.0 - smoothstep(ir_rad - 0.003, ir_rad + 0.003, ir_d);
+                        if (in_iris > 0.01) {
+                            float ir_t = clamp((ip.y + ir_rad) / (2.0 * ir_rad), 0.0, 1.0);
+                            float3 iris_top = (style == 1u) ? float3(0.10, 0.18, 0.52) : float3(0.14, 0.25, 0.42);
+                            float3 iris_bot = (style == 1u) ? float3(0.28, 0.76, 1.00) : float3(0.32, 0.56, 0.74);
+                            float3 ir_col = mix(iris_bot, iris_top, smoothstep(0.15, 0.85, ir_t));
+                            // Dark outer limbal ring
+                            float limbal = smoothstep(ir_rad * 0.74, ir_rad * 0.96, ir_d);
+                            ir_col = mix(ir_col, float3(0.05, 0.07, 0.16), limbal * 0.82);
+                            // Deep crisp pupil
+                            float pup_r = ir_rad * 0.42;
+                            float in_pup = 1.0 - smoothstep(pup_r - 0.0025, pup_r + 0.0025, ir_d);
+                            ir_col = mix(ir_col, float3(0.04, 0.04, 0.08), in_pup);
+                            // Crisp dual glossy softbox catchlights!
+                            float gl1 = 1.0 - smoothstep(0.007, 0.012, length(ip - float2(-0.012, 0.013)));
+                            float gl2 = 1.0 - smoothstep(0.003, 0.006, length(ip - float2( 0.011, -0.010)));
+                            ir_col = mix(ir_col, float3(1.0), clamp(gl1 + gl2 * 0.75, 0.0, 1.0));
+                            eye_col = mix(eye_col, ir_col, in_iris);
+                        }
+                        s_col = mix(s_col, eye_col, in_eye);
+                    }
+
+                    // Crisp curved dark upper eyelash arch with outer wing + delicate eyelid crease
+                    float lash_thick = mix(0.0075, 0.0115, smoothstep(-0.3, 0.95, xn));
+                    float lash_d = abs(el.y - upper_y);
+                    float lash_x = 1.0 - smoothstep(0.95, 1.14, abs(xn - 0.04));
+                    float lash_m = lash_x * (1.0 - smoothstep(lash_thick * 0.5, lash_thick, lash_d));
+                    float3 lash_col = (style == 1u) ? float3(0.09, 0.10, 0.18) : float3(0.13, 0.10, 0.09);
+                    s_col = mix(s_col, lash_col, lash_m * 0.95);
+
+                    // Subtle lower lash hint
+                    float lo_lash_m = (1.0 - smoothstep(0.70, 0.95, abs(xn))) * (1.0 - smoothstep(0.002, 0.0045, abs(el.y - lower_y)));
+                    s_col = mix(s_col, skin_shad * 0.65, lo_lash_m * 0.45 * open_e);
+
+                    // Soft eyelid fold crease above upper lash
+                    float crease_d = abs(el.y - (upper_y + 0.020));
+                    float crease_m = (1.0 - smoothstep(0.65, 0.92, abs(xn))) * (1.0 - smoothstep(0.0015, 0.0045, crease_d));
+                    s_col = mix(s_col, skin_shad * 0.82, crease_m * 0.48);
+
+                    // Expressive tapered eyebrows driven by brow_lift
+                    float by = 0.095 + p.brow_lift * 0.026;
+                    float brow_curve = by + 0.008 * cos(xn * 2.1) - 0.006 * xn;
+                    float brow_w = (style == 1u) ? 0.0075 : 0.0105;
+                    float brow_m = (1.0 - smoothstep(0.88, 1.06, abs(xn))) * (1.0 - smoothstep(brow_w * 0.45, brow_w, abs(el.y - brow_curve)));
+                    s_col = mix(s_col, hair_base * 0.72, brow_m * 0.90);
+                }
+
+                // ---- EXPRESSIVE LIP-SYNCED CURVED MOUTH (NEVER A FLOATING PILL!) ----
+                float m_open = clamp(p.mouth_open, 0.0, 1.0);
+                float2 mp = hp.xy - float2(0.0, -0.135);
+                float m_w = mix(0.064, 0.056, m_open * 0.45) + p.smile_assist * 0.012;
+                float mxn = mp.x / m_w;
+                float smile_arc = 0.015 * mxn * mxn;
+                if (m_open < 0.08) {
+                    // Delicate natural curved smile line + subtle lower lip warmth
+                    float d_line = abs(mp.y - smile_arc);
+                    float line_m = (1.0 - smoothstep(0.88, 1.05, abs(mxn))) * (1.0 - smoothstep(0.003, 0.0065, d_line));
+                    float lip_tint = exp(-dot((mp - float2(0.0, -0.010)) / float2(m_w * 0.65, 0.018),
+                                              (mp - float2(0.0, -0.010)) / float2(m_w * 0.65, 0.018)));
+                    s_col = mix(s_col, float3(0.92, 0.58, 0.58), lip_tint * 0.34);
+                    s_col = mix(s_col, float3(0.46, 0.24, 0.25), line_m * 0.85);
+                } else {
+                    // Cleanly carved open smiling/speaking mouth with upper teeth rim & warm pink tongue!
+                    float m_h = mix(0.014, 0.052, m_open);
+                    float top_lip = smile_arc + 0.004 * (1.0 - mxn * mxn);
+                    float bot_lip = smile_arc - m_h * (1.0 - 0.88 * mxn * mxn);
+                    float in_mx = 1.0 - smoothstep(0.92, 1.04, abs(mxn));
+                    float in_mouth = in_mx * smoothstep(bot_lip - 0.003, bot_lip + 0.003, mp.y)
+                                          * (1.0 - smoothstep(top_lip - 0.003, top_lip + 0.003, mp.y));
+                    if (in_mouth > 0.01) {
+                        float3 m_col = float3(0.32, 0.11, 0.16);
+                        // Warm tongue curve in bottom half
+                        float tongue = 1.0 - smoothstep(0.0, 0.012, mp.y - (bot_lip + m_h * 0.42 - 0.012 * mxn * mxn));
+                        m_col = mix(m_col, float3(0.82, 0.42, 0.46), tongue * 0.82);
+                        // Crisp subtle upper teeth strip
+                        float teeth = smoothstep(top_lip - 0.014, top_lip - 0.005, mp.y);
+                        m_col = mix(m_col, float3(0.97, 0.97, 0.98), teeth * 0.92);
+                        s_col = mix(s_col, m_col, in_mouth);
+                    }
+                    // Thin clean upper mouth outline
+                    float u_out = in_mx * (1.0 - smoothstep(0.0025, 0.0055, abs(mp.y - top_lip)));
+                    s_col = mix(s_col, float3(0.38, 0.18, 0.20), u_out * 0.78);
+                }
+            }
+
+            col = s_col + float3(0.18, 0.20, 0.26) * fill_l * 0.15 + float3(0.55, 0.65, 1.0) * rim * 0.24;
+        } else if (mat_id == 2.0) {
+            // Anisotropic Stylised Hair Shading + Curved Glossy Anime Halo Band!
+            float shade = (style == 1u) ? (0.58 + 0.46 * smoothstep(0.18, 0.36, ndotl)) : (0.42 + 0.62 * ndotl);
+            float halo_y = hp.y - (0.19 - 0.06 * hp.x * hp.x);
+            float aniso_band = exp(-pow(halo_y / 0.042, 2.0)) * smoothstep(-0.10, 0.25, hp.z)
+                             * (0.65 + 0.35 * sin(atan2(hp.x, hp.z) * 18.0));
+            col = hair_base * shade * ao + hair_hi * aniso_band * ((style == 1u) ? 0.55 : 0.28);
+            col += float3(0.45, 0.56, 1.0) * rim * 0.36;
+        } else if (mat_id == 3.0) {
+            // Tailored Studio Jacket / Hoodie with Flush Open-V Inner Tee & Clean Center Seam!
+            float shade = (style == 1u) ? (0.52 + 0.50 * smoothstep(0.15, 0.32, ndotl)) : (0.38 + 0.64 * ndotl);
+            float v_half_w = clamp((pos.y + 0.44) * 0.72, 0.0, 0.13);
+            float in_v = (pos.z > 0.04 && pos.y > -0.44 && pos.y < -0.18)
+                ? (1.0 - smoothstep(v_half_w - 0.008, v_half_w + 0.008, abs(pos.x)))
+                : 0.0;
+            float seam = (1.0 - smoothstep(0.003, 0.008, abs(pos.x))) * smoothstep(-0.42, -0.46, pos.y);
+            float3 fabric = mix(coat_base * (1.0 - 0.25 * seam), tee_base, in_v);
+            col = fabric * shade * ao + float3(0.38, 0.46, 0.78) * rim * 0.30;
+        } else if (mat_id == 4.0) {
+            float shade = 0.46 + 0.56 * ndotl;
+            col = trim_base * shade * ao + float3(0.45, 0.55, 0.95) * rim * 0.32;
+        } else {
+            float shade = 0.56 + 0.46 * ndotl;
+            col = tee_base * shade * ao;
+        }
+
+        // Crisp subtle studio ink contour rim on Anime Cel style
+        if (style == 1u) {
+            float outline = smoothstep(0.76, 0.92, 1.0 - max(dot(N, V), 0.0));
+            col = mix(col, float3(0.09, 0.11, 0.20), outline * 0.58);
+        }
     } else {
-        // Cyber Droid (matte obsidian titanium + luminous cyan LED visor eyes!)
-        if (mat_id == 1.0) base_col = float3(0.84, 0.87, 0.93);
-        else if (mat_id == 2.0) base_col = float3(0.06, 0.08, 0.13);
-        else if (mat_id == 3.0) base_col = float3(0.11, 0.13, 0.18);
-        else if (mat_id == 4.0) base_col = float3(0.12, 0.88, 0.98);
-        else if (mat_id == 5.0) base_col = float3(0.92, 1.0, 1.0);
-        else if (mat_id == 6.0) base_col = float3(0.36, 0.45, 0.98);
+        // ---- STYLE 3: CYBER DROID (Luxury Ceramic Titanium + Obsidian Glass LED Visor) ----
+        if (mat_id == 1.0) {
+            // Pearl-white satin ceramic helmet shell
+            float shade = 0.42 + 0.60 * ndotl;
+            col = float3(0.86, 0.89, 0.94) * shade * ao + float3(0.24, 0.30, 0.42) * fill_l * 0.25;
+            col += float3(0.42, 0.78, 1.0) * rim * 0.48 + float3(0.95, 0.98, 1.0) * spec * 0.45;
+        } else if (mat_id == 2.0) {
+            // Curved High-Gloss Obsidian Glass Faceplate Visor + Animated Glowing Cyan LED Eyes & Voice Waveform!
+            float glass_spec = pow(max(dot(N, H_half), 0.0), 80.0);
+            float3 glass_col = float3(0.035, 0.045, 0.075) + float3(0.16, 0.26, 0.44) * rim * 0.75
+                             + float3(0.85, 0.94, 1.0) * glass_spec * 0.95;
+
+            float gx = clamp(p.gaze_x, -1.0, 1.0) * 0.028 * (p.mirror_camera != 0u ? -1.0 : 1.0);
+            float gy = clamp(-p.gaze_y, -1.0, 1.0) * 0.018;
+            float led_glow = 0.0;
+            for (int side = -1; side <= 1; side += 2) {
+                float open_e = (side < 0) ? clamp(p.eye_r_open, 0.08, 1.0) : clamp(p.eye_l_open, 0.08, 1.0);
+                float2 ec = float2(float(side) * 0.105 + gx, 0.025 + gy);
+                float2 ep = hp.xy - ec;
+                float eh = mix(0.006, 0.034, open_e);
+                float2 q = abs(ep) - float2(0.028, eh * 0.65);
+                float d_led = length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - 0.012;
+                led_glow += (1.0 - smoothstep(-0.003, 0.004, d_led)) * 1.15 + exp(-max(d_led, 0.0) * 42.0) * 0.48;
+            }
+            // Live Audio/Lip-Sync LED Waveform Bar inside lower visor!
+            float m_open = clamp(p.mouth_open, 0.0, 1.0);
+            float2 vp = hp.xy - float2(0.0, -0.055);
+            if (abs(vp.x) < 0.085 && abs(vp.y) < 0.045) {
+                float bar_id = floor((vp.x + 0.085) / 0.024);
+                float bar_local = fract((vp.x + 0.085) / 0.024) - 0.5;
+                float amp = mix(0.005, 0.026, m_open) * (0.55 + 0.45 * sin(bar_id * 1.8 + float(p.frame_counter) * 0.25));
+                float in_bar = (1.0 - smoothstep(0.28, 0.36, abs(bar_local))) * (1.0 - smoothstep(amp, amp + 0.004, abs(vp.y)));
+                led_glow += in_bar * 0.95;
+            }
+
+            float3 led_col = mix(float3(0.14, 0.86, 1.0), float3(0.75, 0.96, 1.0), clamp(led_glow - 0.6, 0.0, 1.0));
+            col = clamp(glass_col + led_col * led_glow, 0.0, 1.0);
+            emissive_override = true;
+        } else if (mat_id == 3.0) {
+            // Armored matte graphite studio shoulders + glowing cyan sternum chevron!
+            float shade = 0.35 + 0.62 * ndotl;
+            col = float3(0.12, 0.14, 0.19) * shade * ao + float3(0.24, 0.72, 1.0) * rim * 0.42;
+            float chev = exp(-pow(abs(pos.y + 0.56 + abs(pos.x) * 0.35) * 45.0, 2.0)) * smoothstep(0.18, 0.12, abs(pos.x));
+            col = clamp(col + float3(0.16, 0.85, 1.0) * chev * 0.95, 0.0, 1.0);
+        } else if (mat_id == 4.0 || mat_id == 5.0) {
+            float shade = 0.36 + 0.60 * ndotl;
+            col = float3(0.19, 0.22, 0.29) * shade * ao + float3(0.55, 0.80, 1.0) * spec * 0.35;
+        } else {
+            // Glowing cyan ear-cup LED ring
+            col = float3(0.22, 0.88, 1.0) * 1.15;
+            emissive_override = true;
+        }
     }
 
-    float shade = (style == 1u)
-        ? (0.58 + 0.46 * smoothstep(0.18, 0.32, ndotl)) // crisp 2-tone anime cel shading!
-        : (0.38 + 0.66 * ndotl);
-
-    float3 col = base_col * shade;
-    // Emissive eyes on Cyber Droid & crisp anime iris specular sparkle
-    if (mat_id == 5.0 || (style == 3u && (mat_id == 4.0 || mat_id == 6.0))) {
-        col = base_col * 1.15 + float3(0.35) * spec;
-    } else {
-        col += float3(0.18, 0.22, 0.34) * max(dot(N, L_rim), 0.0) * 0.45;
-        col += float3(0.55, 0.64, 1.0) * rim * 0.42;
-        col += float3(0.35) * spec * ((mat_id == 2.0) ? 0.55 : 0.22);
-    }
-
-    // Crisp anti-aliased anime silhouette rim outline on Anime Cel style
-    if (style == 1u) {
-        float outline = smoothstep(0.72, 0.90, 1.0 - max(dot(N, V), 0.0));
-        col = mix(col, float3(0.09, 0.10, 0.16), outline * 0.65);
-    }
-
+    (void)emissive_override;
     avatar_tex.write(float4(clamp(col, 0.0, 1.0), 1.0), gid);
 }
 
@@ -618,18 +921,46 @@ inline float3 apply_creative_filter(
         float2 rq = float2(ca * q.x - sa * q.y, sa * q.x + ca * q.y) / dist_eyes;
 
         if (p.creative_filter == 1u) {
-            // Rounded designer frames around each eye + nose bridge
-            float2 ql = abs(rq - float2(-0.52, 0.0)) - float2(0.28, 0.21);
-            float2 qr = abs(rq - float2( 0.52, 0.0)) - float2(0.28, 0.21);
-            float dl = length(max(ql, float2(0.0))) + min(max(ql.x, ql.y), 0.0) - 0.11;
-            float dr = length(max(qr, float2(0.0))) + min(max(qr.x, qr.y), 0.0) - 0.11;
-            float d_lens = min(dl, dr);
-            float d_bridge = length(max(abs(rq - float2(0.0, -0.05)) - float2(0.16, 0.028), float2(0.0)));
-            float frame_m = 1.0 - smoothstep(0.0, 0.048, min(abs(d_lens), d_bridge));
-            float lens_m = 1.0 - smoothstep(-0.01, 0.015, d_lens);
-            float glint = smoothstep(0.25, 0.55, rq.x * 0.6 - rq.y * 0.9) * 0.16;
-            col = mix(col, clamp(col * float3(0.84, 0.88, 0.96) + float3(glint), 0.0, 1.0), lens_m * 0.55);
-            col = mix(col, float3(0.08, 0.09, 0.12), frame_m * 0.94);
+            // Sleek Designer Wayfarer / Oliver Peoples Studio Eyewear (sits cleanly below eyebrows!)
+            float2 sym = float2(abs(rq.x), rq.y);
+            // Wide sleek optical lens proportion with subtle lower cheek taper
+            float2 lc = sym - float2(0.51, 0.065);
+            float taper_x = lc.x * (1.0 + 0.09 * smoothstep(-0.10, 0.26, lc.y));
+            float brow_tilt = lc.y + 0.022 * lc.x;
+            float2 lq = abs(float2(taper_x, brow_tilt)) - float2(0.245, 0.115);
+            float d_lens = length(max(lq, float2(0.0))) + min(max(lq.x, lq.y), 0.0) - 0.115;
+
+            // Graceful arched keyhole nose bridge cleanly connecting inner rims
+            float bridge_y = -0.028 - 0.042 * cos(clamp(sym.x / 0.16, 0.0, 1.0) * 1.5708);
+            float d_bridge = sd_segment_2d(sym, float2(0.0, bridge_y), float2(0.175, -0.028)) - 0.019;
+
+            // Sleek tapered temple arms extending from upper outer hinge toward ears
+            float d_temple = sd_segment_2d(sym, float2(0.86, -0.045), float2(1.18, -0.015))
+                           - mix(0.024, 0.013, clamp((sym.x - 0.86) / 0.32, 0.0, 1.0));
+
+            // Clubmaster-inspired slightly bolder browline tapering to sleek lower rim
+            float rim_w = mix(0.032, 0.020, smoothstep(-0.10, 0.15, lc.y));
+            float d_rim = abs(d_lens) - rim_w;
+            float d_frame = min(d_rim, min(d_bridge, d_temple));
+
+            // Soft realistic drop shadow beneath lower frame rim onto cheeks
+            float2 sh_lc = (sym - float2(0.51, 0.105));
+            float sh_d = abs(length(max(abs(sh_lc) - float2(0.24, 0.11), float2(0.0))) - 0.11);
+            float shadow_m = (1.0 - smoothstep(0.0, 0.055, sh_d)) * smoothstep(0.0, 0.12, lc.y) * fg_alpha * 0.22;
+            col *= (1.0 - shadow_m);
+
+            // Subtle anti-reflective coated optical lens + realistic diagonal window sheen
+            float lens_m = 1.0 - smoothstep(-0.010, 0.010, d_lens);
+            float diag_sheen = exp(-pow((rq.x * 0.72 - rq.y * 0.95 - 0.10) * 4.2, 2.0)) * 0.20
+                             + exp(-pow((rq.x * 0.72 - rq.y * 0.95 + 0.44) * 6.8, 2.0)) * 0.09;
+            float3 lens_col = clamp(col * float3(0.90, 0.92, 0.97) + float3(0.78, 0.90, 1.0) * diag_sheen, 0.0, 1.0);
+            col = mix(col, lens_col, lens_m * 0.48);
+
+            // Acetate/Titanium frame with crisp upper specular highlight bevel
+            float frame_m = (1.0 - smoothstep(-0.007, 0.010, d_frame)) * smoothstep(0.15, 0.65, fg_alpha + 0.35);
+            float bevel_hi = smoothstep(-0.02, -0.18, lc.y) * 0.20;
+            float3 frame_col = float3(0.08, 0.085, 0.105) + float3(0.32, 0.36, 0.46) * bevel_hi;
+            col = mix(col, frame_col, frame_m * 0.96);
         } else {
             // Cyberpunk glowing AR visor across both eyes
             float2 qv = abs(rq - float2(0.0, -0.02)) - float2(0.88, 0.23);
@@ -642,17 +973,19 @@ inline float3 apply_creative_filter(
             col = clamp(col + grad * visor_edge * 0.85, 0.0, 1.0);
         }
     }
-    // 3: Depth-Ordered Neon Aura Halo (glows behind your head via RVM matte!)
+    // 3: Depth-Ordered Neon Aura Halo (floats gracefully above crown of hair with smooth depth wrap!)
     else if (p.creative_filter == 3u && p.face_valid != 0u) {
-        float2 head_top = src_to_out_uv(float2(p.face_cx, p.face_cy - p.face_ry * 1.05), p);
-        float2 d = (out_uv - head_top) * float2(aspect, 2.75);
-        float ring_r = max(p.face_rx * 1.25 * max(p.gimbal_zoom, 1.0), 0.08);
+        float2 head_top = src_to_out_uv(float2(p.face_cx, p.face_cy - p.face_ry * 1.44), p);
+        float2 d = (out_uv - head_top) * float2(aspect, 3.4);
+        float ring_r = max(p.face_rx * 1.15 * max(p.gimbal_zoom, 1.0), 0.075);
         float dist_ring = abs(length(d) - ring_r);
-        float glow = exp(-dist_ring * 32.0) * 1.1 + exp(-dist_ring * 8.0) * 0.35;
-        // Back arc passes behind hair (1 - fg_alpha); front lower arc passes softly in front!
-        float depth_vis = (out_uv.y < head_top.y) ? (1.0 - fg_alpha * 0.92) : 1.0;
-        float3 halo_col = mix(float3(0.38, 0.48, 1.0), float3(0.24, 0.95, 0.88), 0.5 + 0.5 * sin(float(p.frame_counter) * 0.05));
-        col = clamp(col + halo_col * glow * depth_vis, 0.0, 1.0);
+        float core = exp(-dist_ring * 52.0) * 1.35;
+        float aura = exp(-dist_ring * 12.0) * 0.42;
+        // Smooth 3D perspective transition (back arc tucked behind hair, front arc cleanly in front — ZERO hard cut!)
+        float back_arc = smoothstep(head_top.y + 0.014, head_top.y - 0.014, out_uv.y);
+        float depth_vis = mix(1.0, 1.0 - fg_alpha * 0.90, back_arc);
+        float3 halo_col = mix(float3(0.42, 0.52, 1.0), float3(0.24, 0.96, 0.90), 0.5 + 0.5 * sin(float(p.frame_counter) * 0.05));
+        col = clamp(col + (float3(0.95, 0.98, 1.0) * core + halo_col * aura) * depth_vis, 0.0, 1.0);
     }
     // 4: Anime Ink Cel-Shader (stylized posterized lighting + crisp Sobel ink outlines)
     else if (p.creative_filter == 4u) {
@@ -946,14 +1279,14 @@ kernel void cinema_cas_and_grade(
         graded = composite_pip(graded, out_uv, pip_tex, p);
     }
 
-    // 6. Retina Broadcast Lower-Third Overlay (Bottom-Left Broadcast Safe Zone)
+    // 6. Retina Broadcast Lower-Third Overlay (Bottom-Left Broadcast Safe Zone, premultiplied alpha)
     if (p.lower_third_enabled != 0u && p.has_lower_third != 0u) {
         float2 lt_min = float2(0.032, 0.825);
         float2 lt_size = float2(0.42, 0.125);
         float2 luv = (out_uv - lt_min) / lt_size;
         if (luv.x >= 0.0 && luv.x <= 1.0 && luv.y >= 0.0 && luv.y <= 1.0) {
             float4 lt = lower_third_tex.sample(lin_s, luv);
-            graded = mix(graded, lt.rgb, clamp(lt.a, 0.0, 1.0));
+            graded = clamp(lt.rgb + graded * (1.0 - clamp(lt.a, 0.0, 1.0)), 0.0, 1.0);
         }
     }
 

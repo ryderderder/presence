@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const STEP_AWAY_MAX_FRAMES: usize = 72; // ~2.4 seconds @ 30 FPS seamless ping-pong nodding loop
+const STEP_AWAY_MAX_FRAMES: usize = 36; // ~2.4 seconds sampled @ 15Hz -> interpolated smoothly to 30-60 FPS (~74 MB RAM vs 1.2 GB!)
 
 /// Completed SOTA AI + VideoToolbox ML packet produced on the background worker thread
 /// for zero-stall consumption by the 60 Hz GPUI + MetalFX 4K render loop.
@@ -33,17 +33,48 @@ pub struct ProcessedCameraPacket {
     pub arrived_at: Instant,
 }
 
+/// Compact half-res (960x540) Step-Away loop frame — upscaled cleanly to 4K via Apple MetalFX!
 #[derive(Clone)]
 struct LoopFrame {
     width: u32,
     height: u32,
     eye_bgra: Vec<u8>,
-    raw_bgra: Vec<u8>,
     mask: Option<(u32, u32, Vec<u8>)>,
-    face_masks: Option<SemanticFaceMasks>,
     face_geom: StudioFaceGeometry,
     face: FaceTrackingResult,
     telemetry: ProcessTelemetry,
+}
+
+/// Fast 2x box downsample for compact Step-Away ring-buffer storage (saves ~1.1 GB RAM).
+fn downsample_bgra_2x(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let sw = w as usize;
+    let sh = h as usize;
+    if sw < 4 || sh < 4 || src.len() < sw * sh * 4 {
+        return (w, h, src.to_vec());
+    }
+    let dw = sw / 2;
+    let dh = sh / 2;
+    let mut dst = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let r0 = (dy * 2) * sw * 4;
+        let r1 = (dy * 2 + 1) * sw * 4;
+        let dst_row = dy * dw * 4;
+        for dx in 0..dw {
+            let s00 = r0 + (dx * 2) * 4;
+            let s10 = s00 + 4;
+            let s01 = r1 + (dx * 2) * 4;
+            let s11 = s01 + 4;
+            let di = dst_row + dx * 4;
+            for c in 0..4 {
+                let sum = src[s00 + c] as u32
+                    + src[s10 + c] as u32
+                    + src[s01 + c] as u32
+                    + src[s11 + c] as u32;
+                dst[di + c] = ((sum + 2) >> 2) as u8;
+            }
+        }
+    }
+    (dw as u32, dh as u32, dst)
 }
 
 #[derive(Default)]
@@ -118,6 +149,7 @@ impl StudioWorker {
                 let mut loop_buf: VecDeque<LoopFrame> = VecDeque::with_capacity(STEP_AWAY_MAX_FRAMES);
                 let mut loop_cursor: usize = 0;
                 let mut loop_dir: isize = 1;
+                let mut loop_sample_tick: u32 = 0;
                 let mut last_loop_emit = Instant::now();
 
                 while !stop_ref.load(Ordering::Relaxed) {
@@ -160,9 +192,9 @@ impl StudioWorker {
                         .poll_frame()
                         .map(|(pw, ph, data)| (pw, ph, data.to_vec()));
 
-                    // Step-Away / Natural Nodding Freeze Loop playback (30 FPS seamless ping-pong)
+                    // Step-Away / Natural Nodding Freeze Loop playback (smooth 15Hz->60FPS ping-pong)
                     if step_away && !loop_buf.is_empty() {
-                        if last_loop_emit.elapsed() >= Duration::from_millis(33) {
+                        if last_loop_emit.elapsed() >= Duration::from_millis(66) {
                             last_loop_emit = Instant::now();
                             let len = loop_buf.len();
                             let idx = loop_cursor.min(len - 1);
@@ -189,14 +221,15 @@ impl StudioWorker {
                                 (None, 0.0)
                             };
 
+                            let raw_copy = lf.eye_bgra.clone();
                             let packet = ProcessedCameraPacket {
                                 width: lf.width,
                                 height: lf.height,
                                 eye_bgra: lf.eye_bgra,
                                 vt_mid_bgra,
-                                raw_bgra: lf.raw_bgra,
+                                raw_bgra: raw_copy,
                                 mask: lf.mask,
-                                face_masks: lf.face_masks,
+                                face_masks: None,
                                 face_geom: lf.face_geom,
                                 pip_frame,
                                 face: lf.face,
@@ -247,23 +280,25 @@ impl StudioWorker {
                             telemetry.seg_ms = cap.face.seg_ms;
                         }
 
-                        // Record into rolling Step-Away natural nodding buffer (every live frame)
-                        if loop_buf.len() >= STEP_AWAY_MAX_FRAMES {
-                            loop_buf.pop_front();
+                        // Record compact half-res frame every 2nd capture into rolling Step-Away buffer (~74 MB cap)
+                        loop_sample_tick = loop_sample_tick.wrapping_add(1);
+                        if loop_sample_tick.is_multiple_of(2) {
+                            if loop_buf.len() >= STEP_AWAY_MAX_FRAMES {
+                                loop_buf.pop_front();
+                            }
+                            let (lw, lh, half_eye) = downsample_bgra_2x(&ai_out.eye_bgra, w, h);
+                            loop_buf.push_back(LoopFrame {
+                                width: lw,
+                                height: lh,
+                                eye_bgra: half_eye,
+                                mask: mask.clone(),
+                                face_geom: ai_out.face_geom,
+                                face: face.clone(),
+                                telemetry: telemetry.clone(),
+                            });
+                            loop_cursor = loop_buf.len().saturating_sub(1);
+                            loop_dir = -1;
                         }
-                        loop_buf.push_back(LoopFrame {
-                            width: w,
-                            height: h,
-                            eye_bgra: ai_out.eye_bgra.clone(),
-                            raw_bgra: cap.frame.data.clone(),
-                            mask: mask.clone(),
-                            face_masks: ai_out.face_masks.clone(),
-                            face_geom: ai_out.face_geom,
-                            face: face.clone(),
-                            telemetry: telemetry.clone(),
-                        });
-                        loop_cursor = loop_buf.len().saturating_sub(1);
-                        loop_dir = -1;
 
                         let packet = ProcessedCameraPacket {
                             width: w,
@@ -289,7 +324,7 @@ impl StudioWorker {
                             o.hw_exposure_supported = cap.hw_exposure_supported;
                             o.hw_wb_lock_supported = cap.hw_wb_lock_supported;
                             o.last_eye_offset_norm = telemetry.last_eye_offset_norm;
-                            o.loop_buffer_ready = loop_buf.len() >= 15;
+                            o.loop_buffer_ready = loop_buf.len() >= 8;
                             o.latest = Some(packet);
                         }
                     } else {
