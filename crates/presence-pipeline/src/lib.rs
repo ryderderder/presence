@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
-    /// BGRA8 pixel buffer (Phase 1 CPU/staging; will upgrade to zero-copy IOSurface/Metal texture).
+    /// Tightly-packed BGRA8 pixel buffer.
     pub data: Vec<u8>,
     pub captured_at: Instant,
 }
@@ -16,7 +16,8 @@ pub struct VideoFrame {
 pub struct LatencyMetrics {
     pub fps: f32,
     pub capture_ms: f32,
-    pub ai_ms: f32,
+    pub vision_ms: f32,
+    pub gaze_ms: f32,
     pub render_ms: f32,
     pub total_ms: f32,
 }
@@ -30,14 +31,43 @@ impl LatencyMetrics {
     }
 }
 
-/// Active effect toggles for the Phase 1 prototype.
+/// Eye-contact synthesis engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EyeContactEngine {
+    /// DeepWarp CNN via ONNX Runtime + CoreML (learned optical flow + lighting correction).
+    NeuralDeepWarp,
+    /// Rigid iris translation with seamless sclera stretch + donor synthesis.
+    RigidIris,
+}
+
+/// Studio gimbal framing preset for Face Tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FramingPreset {
+    /// Close-up podcast / headshot crop (dramatic zoom & tight lock).
+    Tight,
+    /// Classic head-and-shoulders studio framing.
+    Studio,
+    /// Wide desk shot with gentle pan/tilt tracking.
+    Wide,
+}
+
+/// Active effect toggles for the Presence studio prototype.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioConfig {
     pub eye_contact_enabled: bool,
+    pub eye_contact_engine: EyeContactEngine,
     pub eye_contact_strength: f32,
+    /// Vertical lift in units of eye width (positive lifts gaze up toward webcam above screen).
+    pub eye_vertical_lift: f32,
+    /// Horizontal target offset in units of eye width (calibrated or manually nudged).
+    pub eye_horizontal_bias: f32,
     pub face_tracking_enabled: bool,
+    pub framing_preset: FramingPreset,
+    /// Automatically counter-rotates minor head/camera tilt.
+    pub auto_level_horizon: bool,
     pub auto_frame_smoothing: f32,
     pub show_before_after: bool,
+    pub show_tracking_hud: bool,
     pub recording_mode_only_allowed: bool,
 }
 
@@ -45,10 +75,16 @@ impl Default for StudioConfig {
     fn default() -> Self {
         Self {
             eye_contact_enabled: true,
-            eye_contact_strength: 0.85,
+            eye_contact_engine: EyeContactEngine::NeuralDeepWarp,
+            eye_contact_strength: 1.0,
+            eye_vertical_lift: 0.14,
+            eye_horizontal_bias: 0.0,
             face_tracking_enabled: true,
-            auto_frame_smoothing: 0.75,
+            framing_preset: FramingPreset::Studio,
+            auto_level_horizon: true,
+            auto_frame_smoothing: 0.72,
             show_before_after: false,
+            show_tracking_hud: false,
             recording_mode_only_allowed: false,
         }
     }

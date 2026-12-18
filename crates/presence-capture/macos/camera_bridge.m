@@ -8,24 +8,27 @@
 #include <string.h>
 #include <mach/mach_time.h>
 
+#define PRESENCE_MAX_EYE_PTS 16
+
+typedef struct {
+    float x;
+    float y;
+} PresencePoint2D;
+
 typedef struct {
     bool face_detected;
     float face_x;
     float face_y;
     float face_w;
     float face_h;
-    float left_eye_x;
-    float left_eye_y;
-    float left_eye_w;
-    float left_eye_h;
-    float right_eye_x;
-    float right_eye_y;
-    float right_eye_w;
-    float right_eye_h;
-    float left_pupil_x;
-    float left_pupil_y;
-    float right_pupil_x;
-    float right_pupil_y;
+    PresencePoint2D left_eye_pts[PRESENCE_MAX_EYE_PTS];
+    uint32_t left_eye_count;
+    PresencePoint2D right_eye_pts[PRESENCE_MAX_EYE_PTS];
+    uint32_t right_eye_count;
+    PresencePoint2D left_pupil;
+    bool has_left_pupil;
+    PresencePoint2D right_pupil;
+    bool has_right_pupil;
     float yaw_deg;
     float pitch_deg;
     float roll_deg;
@@ -65,7 +68,6 @@ static double now_ms(void) {
 @property (nonatomic, assign) PresenceFrameHeader latestHeader;
 @property (nonatomic, assign) PresenceFaceData latestFace;
 @property (nonatomic, assign) BOOL visionBusy;
-@property (nonatomic, assign) double lastFrameTimeMs;
 @property (nonatomic, copy) NSString *pendingDeviceId;
 @end
 
@@ -81,7 +83,6 @@ static double now_ms(void) {
         memset(&_latestHeader, 0, sizeof(_latestHeader));
         memset(&_latestFace, 0, sizeof(_latestFace));
         _visionBusy = NO;
-        _lastFrameTimeMs = 0.0;
     }
     return self;
 }
@@ -112,14 +113,9 @@ static double now_ms(void) {
     self.pendingDeviceId = deviceId;
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
     [self.frameLock lock];
-    self.latestHeader = (PresenceFrameHeader){
-        .width = self.latestHeader.width,
-        .height = self.latestHeader.height,
-        .frame_seq = self.latestHeader.frame_seq,
-        .capture_ms = self.latestHeader.capture_ms,
-        .face = self.latestFace,
-        .permission_status = [self currentPermissionStatus]
-    };
+    PresenceFrameHeader h = self.latestHeader;
+    h.permission_status = [self currentPermissionStatus];
+    self.latestHeader = h;
     [self.frameLock unlock];
 
     if (status == AVAuthorizationStatusAuthorized) {
@@ -130,9 +126,9 @@ static double now_ms(void) {
             __strong typeof(self) strongSelf = weakSelf;
             if (!strongSelf) return;
             [strongSelf.frameLock lock];
-            PresenceFrameHeader h = strongSelf.latestHeader;
-            h.permission_status = granted ? 1 : 2;
-            strongSelf.latestHeader = h;
+            PresenceFrameHeader hdr = strongSelf.latestHeader;
+            hdr.permission_status = granted ? 1 : 2;
+            strongSelf.latestHeader = hdr;
             [strongSelf.frameLock unlock];
             if (granted) {
                 [strongSelf configureAndStartSession:strongSelf.pendingDeviceId];
@@ -204,48 +200,39 @@ static double now_ms(void) {
     });
 }
 
-static void extract_region_bounds(VNFaceLandmarkRegion2D *region,
-                                  CGRect faceBox,
-                                  float *outX, float *outY, float *outW, float *outH) {
+static uint32_t copy_region_points(VNFaceLandmarkRegion2D *region,
+                                   CGRect faceBox,
+                                   PresencePoint2D *outPts,
+                                   uint32_t maxPts) {
     if (!region || region.pointCount == 0) {
-        *outX = *outY = *outW = *outH = 0.0f;
-        return;
+        return 0;
     }
     const CGPoint *pts = region.normalizedPoints;
-    CGFloat minX = 1.0, maxX = 0.0, minY = 1.0, maxY = 0.0;
-    for (NSUInteger i = 0; i < region.pointCount; i++) {
-        // Vision landmark points are normalized within faceBox (bottom-left origin)
-        CGFloat imgX = faceBox.origin.x + pts[i].x * faceBox.size.width;
-        CGFloat imgYBottom = faceBox.origin.y + pts[i].y * faceBox.size.height;
-        CGFloat imgYTop = 1.0 - imgYBottom;
-        if (imgX < minX) minX = imgX;
-        if (imgX > maxX) maxX = imgX;
-        if (imgYTop < minY) minY = imgYTop;
-        if (imgYTop > maxY) maxY = imgYTop;
+    uint32_t count = (uint32_t)MIN(region.pointCount, (NSUInteger)maxPts);
+    for (uint32_t i = 0; i < count; i++) {
+        outPts[i].x = (float)(faceBox.origin.x + pts[i].x * faceBox.size.width);
+        outPts[i].y = (float)(1.0 - (faceBox.origin.y + pts[i].y * faceBox.size.height));
     }
-    *outX = (float)minX;
-    *outY = (float)minY;
-    *outW = (float)(maxX - minX);
-    *outH = (float)(maxY - minY);
+    return count;
 }
 
-static void extract_pupil_center(VNFaceLandmarkRegion2D *pupilRegion,
-                                 CGRect faceBox,
-                                 float fallbackX, float fallbackY,
-                                 float *outX, float *outY) {
+static bool extract_pupil(VNFaceLandmarkRegion2D *pupilRegion,
+                          CGRect faceBox,
+                          PresencePoint2D *outPt) {
     if (!pupilRegion || pupilRegion.pointCount == 0) {
-        *outX = fallbackX;
-        *outY = fallbackY;
-        return;
+        outPt->x = 0.0f;
+        outPt->y = 0.0f;
+        return false;
     }
     const CGPoint *pts = pupilRegion.normalizedPoints;
-    CGFloat sumX = 0.0, sumY = 0.0;
+    double sx = 0.0, sy = 0.0;
     for (NSUInteger i = 0; i < pupilRegion.pointCount; i++) {
-        sumX += faceBox.origin.x + pts[i].x * faceBox.size.width;
-        sumY += 1.0 - (faceBox.origin.y + pts[i].y * faceBox.size.height);
+        sx += faceBox.origin.x + pts[i].x * faceBox.size.width;
+        sy += 1.0 - (faceBox.origin.y + pts[i].y * faceBox.size.height);
     }
-    *outX = (float)(sumX / (CGFloat)pupilRegion.pointCount);
-    *outY = (float)(sumY / (CGFloat)pupilRegion.pointCount);
+    outPt->x = (float)(sx / (double)pupilRegion.pointCount);
+    outPt->y = (float)(sy / (double)pupilRegion.pointCount);
+    return true;
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output
@@ -255,7 +242,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imageBuffer) return;
 
-    // Kick off non-blocking Vision face/eye landmark detection on Apple Neural Engine
     BOOL shouldRunVision = NO;
     [self.frameLock lock];
     if (!self.visionBusy) {
@@ -269,6 +255,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         dispatch_async(self.visionQueue, ^{
             double aiStart = now_ms();
             VNDetectFaceLandmarksRequest *request = [[VNDetectFaceLandmarksRequest alloc] init];
+            request.revision = VNDetectFaceLandmarksRequestRevision3;
+            request.constellation = VNRequestFaceLandmarksConstellation76Points;
+
             VNImageRequestHandler *handler = [[VNImageRequestHandler alloc]
                 initWithCVPixelBuffer:imageBuffer
                           orientation:kCGImagePropertyOrientationUp
@@ -282,8 +271,18 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             fd.ai_ms = (float)(now_ms() - aiStart);
 
             if (!err && request.results.count > 0) {
+                // Pick the largest (primary) face
                 VNFaceObservation *obs = request.results.firstObject;
-                CGRect bb = obs.boundingBox; // bottom-left normalized
+                CGFloat bestArea = obs.boundingBox.size.width * obs.boundingBox.size.height;
+                for (VNFaceObservation *cand in request.results) {
+                    CGFloat area = cand.boundingBox.size.width * cand.boundingBox.size.height;
+                    if (area > bestArea) {
+                        obs = cand;
+                        bestArea = area;
+                    }
+                }
+
+                CGRect bb = obs.boundingBox;
                 fd.face_detected = true;
                 fd.face_x = (float)bb.origin.x;
                 fd.face_y = (float)(1.0 - (bb.origin.y + bb.size.height));
@@ -296,16 +295,10 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
                 VNFaceLandmarks2D *lm = obs.landmarks;
                 if (lm) {
-                    extract_region_bounds(lm.leftEye, bb, &fd.left_eye_x, &fd.left_eye_y, &fd.left_eye_w, &fd.left_eye_h);
-                    extract_region_bounds(lm.rightEye, bb, &fd.right_eye_x, &fd.right_eye_y, &fd.right_eye_w, &fd.right_eye_h);
-                    extract_pupil_center(lm.leftPupil, bb,
-                                         fd.left_eye_x + fd.left_eye_w * 0.5f,
-                                         fd.left_eye_y + fd.left_eye_h * 0.5f,
-                                         &fd.left_pupil_x, &fd.left_pupil_y);
-                    extract_pupil_center(lm.rightPupil, bb,
-                                         fd.right_eye_x + fd.right_eye_w * 0.5f,
-                                         fd.right_eye_y + fd.right_eye_h * 0.5f,
-                                         &fd.right_pupil_x, &fd.right_pupil_y);
+                    fd.left_eye_count = copy_region_points(lm.leftEye, bb, fd.left_eye_pts, PRESENCE_MAX_EYE_PTS);
+                    fd.right_eye_count = copy_region_points(lm.rightEye, bb, fd.right_eye_pts, PRESENCE_MAX_EYE_PTS);
+                    fd.has_left_pupil = extract_pupil(lm.leftPupil, bb, &fd.left_pupil);
+                    fd.has_right_pupil = extract_pupil(lm.rightPupil, bb, &fd.right_pupil);
                 }
             }
 

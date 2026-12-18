@@ -17,10 +17,12 @@ gpui = { version = "0.2", features = ["runtime_shaders"] }
 image = { version = "0.25", default-features = false }
 smallvec = "1"
 cc = "1"
+ort = { version = "2.0.0-rc.15", features = ["coreml"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [profile.dev.package.presence-ai]
 opt-level = 3

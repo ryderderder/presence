@@ -4,6 +4,8 @@ use std::ffi::{CStr, CString};
 use std::time::Instant;
 use thiserror::Error;
 
+pub const MAX_EYE_POINTS: usize = 16;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CameraDevice {
     pub id: String,
@@ -19,28 +21,54 @@ pub enum CameraPermission {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+pub struct RawPoint2D {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct RawFaceData {
     pub face_detected: bool,
     pub face_x: f32,
     pub face_y: f32,
     pub face_w: f32,
     pub face_h: f32,
-    pub left_eye_x: f32,
-    pub left_eye_y: f32,
-    pub left_eye_w: f32,
-    pub left_eye_h: f32,
-    pub right_eye_x: f32,
-    pub right_eye_y: f32,
-    pub right_eye_w: f32,
-    pub right_eye_h: f32,
-    pub left_pupil_x: f32,
-    pub left_pupil_y: f32,
-    pub right_pupil_x: f32,
-    pub right_pupil_y: f32,
+    pub left_eye_pts: [RawPoint2D; MAX_EYE_POINTS],
+    pub left_eye_count: usize,
+    pub right_eye_pts: [RawPoint2D; MAX_EYE_POINTS],
+    pub right_eye_count: usize,
+    pub left_pupil: RawPoint2D,
+    pub has_left_pupil: bool,
+    pub right_pupil: RawPoint2D,
+    pub has_right_pupil: bool,
     pub yaw_deg: f32,
     pub pitch_deg: f32,
     pub roll_deg: f32,
     pub ai_ms: f32,
+}
+
+impl Default for RawFaceData {
+    fn default() -> Self {
+        Self {
+            face_detected: false,
+            face_x: 0.0,
+            face_y: 0.0,
+            face_w: 0.0,
+            face_h: 0.0,
+            left_eye_pts: [RawPoint2D::default(); MAX_EYE_POINTS],
+            left_eye_count: 0,
+            right_eye_pts: [RawPoint2D::default(); MAX_EYE_POINTS],
+            right_eye_count: 0,
+            left_pupil: RawPoint2D::default(),
+            has_left_pupil: false,
+            right_pupil: RawPoint2D::default(),
+            has_right_pupil: false,
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            roll_deg: 0.0,
+            ai_ms: 0.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -62,32 +90,60 @@ pub enum CaptureError {
 
 #[cfg(target_os = "macos")]
 mod ffi {
+    use super::MAX_EYE_POINTS;
     use std::os::raw::c_char;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
+    pub struct PresencePoint2D {
+        pub x: f32,
+        pub y: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     pub struct PresenceFaceData {
         pub face_detected: bool,
         pub face_x: f32,
         pub face_y: f32,
         pub face_w: f32,
         pub face_h: f32,
-        pub left_eye_x: f32,
-        pub left_eye_y: f32,
-        pub left_eye_w: f32,
-        pub left_eye_h: f32,
-        pub right_eye_x: f32,
-        pub right_eye_y: f32,
-        pub right_eye_w: f32,
-        pub right_eye_h: f32,
-        pub left_pupil_x: f32,
-        pub left_pupil_y: f32,
-        pub right_pupil_x: f32,
-        pub right_pupil_y: f32,
+        pub left_eye_pts: [PresencePoint2D; MAX_EYE_POINTS],
+        pub left_eye_count: u32,
+        pub right_eye_pts: [PresencePoint2D; MAX_EYE_POINTS],
+        pub right_eye_count: u32,
+        pub left_pupil: PresencePoint2D,
+        pub has_left_pupil: bool,
+        pub right_pupil: PresencePoint2D,
+        pub has_right_pupil: bool,
         pub yaw_deg: f32,
         pub pitch_deg: f32,
         pub roll_deg: f32,
         pub ai_ms: f32,
+    }
+
+    impl Default for PresenceFaceData {
+        fn default() -> Self {
+            Self {
+                face_detected: false,
+                face_x: 0.0,
+                face_y: 0.0,
+                face_w: 0.0,
+                face_h: 0.0,
+                left_eye_pts: [PresencePoint2D::default(); MAX_EYE_POINTS],
+                left_eye_count: 0,
+                right_eye_pts: [PresencePoint2D::default(); MAX_EYE_POINTS],
+                right_eye_count: 0,
+                left_pupil: PresencePoint2D::default(),
+                has_left_pupil: false,
+                right_pupil: PresencePoint2D::default(),
+                has_right_pupil: false,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                roll_deg: 0.0,
+                ai_ms: 0.0,
+            }
+        }
     }
 
     #[repr(C)]
@@ -219,6 +275,23 @@ impl MacCaptureSession {
             self.last_seq = header.frame_seq;
             let len = (header.width * header.height * 4) as usize;
             let f = header.face;
+            let mut left_pts = [RawPoint2D::default(); MAX_EYE_POINTS];
+            let mut right_pts = [RawPoint2D::default(); MAX_EYE_POINTS];
+            let lc = (f.left_eye_count as usize).min(MAX_EYE_POINTS);
+            let rc = (f.right_eye_count as usize).min(MAX_EYE_POINTS);
+            for i in 0..lc {
+                left_pts[i] = RawPoint2D {
+                    x: f.left_eye_pts[i].x,
+                    y: f.left_eye_pts[i].y,
+                };
+            }
+            for i in 0..rc {
+                right_pts[i] = RawPoint2D {
+                    x: f.right_eye_pts[i].x,
+                    y: f.right_eye_pts[i].y,
+                };
+            }
+
             Some(CapturedFrame {
                 frame: VideoFrame {
                     width: header.width,
@@ -233,18 +306,20 @@ impl MacCaptureSession {
                     face_y: f.face_y,
                     face_w: f.face_w,
                     face_h: f.face_h,
-                    left_eye_x: f.left_eye_x,
-                    left_eye_y: f.left_eye_y,
-                    left_eye_w: f.left_eye_w,
-                    left_eye_h: f.left_eye_h,
-                    right_eye_x: f.right_eye_x,
-                    right_eye_y: f.right_eye_y,
-                    right_eye_w: f.right_eye_w,
-                    right_eye_h: f.right_eye_h,
-                    left_pupil_x: f.left_pupil_x,
-                    left_pupil_y: f.left_pupil_y,
-                    right_pupil_x: f.right_pupil_x,
-                    right_pupil_y: f.right_pupil_y,
+                    left_eye_pts: left_pts,
+                    left_eye_count: lc,
+                    right_eye_pts: right_pts,
+                    right_eye_count: rc,
+                    left_pupil: RawPoint2D {
+                        x: f.left_pupil.x,
+                        y: f.left_pupil.y,
+                    },
+                    has_left_pupil: f.has_left_pupil,
+                    right_pupil: RawPoint2D {
+                        x: f.right_pupil.x,
+                        y: f.right_pupil.y,
+                    },
+                    has_right_pupil: f.has_right_pupil,
                     yaw_deg: f.yaw_deg,
                     pitch_deg: f.pitch_deg,
                     roll_deg: f.roll_deg,
