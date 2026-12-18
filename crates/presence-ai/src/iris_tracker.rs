@@ -295,7 +295,7 @@ pub fn point_in_polygon(px: f32, py: f32, poly: &[Point2D]) -> bool {
 }
 
 /// Detect the dark iris center strictly inside the eye aperture by contrasting against sclera brightness.
-fn detect_iris_center(
+pub(crate) fn detect_iris_center(
     bgra: &[u8],
     w: usize,
     h: usize,

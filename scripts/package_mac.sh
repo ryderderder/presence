@@ -23,8 +23,11 @@ mkdir -p "$APP_DIR/Contents/MacOS" \
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Presence"
 
 if [ -d "$ROOT_DIR/models" ]; then
-    cp -f "$ROOT_DIR/models/"*.onnx "$APP_DIR/Contents/Resources/models/" 2>/dev/null || true
-    cp -f "$ROOT_DIR/models/"*.json "$APP_DIR/Contents/Resources/models/" 2>/dev/null || true
+    for m in face_landmarks.onnx face_parsing.onnx rvm_resnet50_fp32.onnx; do
+        if [ -f "$ROOT_DIR/models/$m" ]; then
+            cp -f "$ROOT_DIR/models/$m" "$APP_DIR/Contents/Resources/models/"
+        fi
+    done
 fi
 
 if [ -d "$ROOT_DIR/assets/luts" ]; then

@@ -141,16 +141,18 @@ impl FaceMeshEngine {
             return Ok(None);
         }
 
-        // Standard MediaPipe detection_to_roi: 1.5x square around face bounding box
+        // Standard MediaPipe detection_to_roi: 1.60x square around face bounding box
+        // (extra breathing room ensures fast head motion never clips out of ROI!)
         let fcx = (face_box.x + face_box.width * 0.5) * w as f32;
         let fcy = (face_box.y + face_box.height * 0.48) * h as f32;
         let side = (face_box.width * w as f32)
             .max(face_box.height * h as f32)
-            * 1.52;
+            * 1.60;
         let scale = side / MESH_SIZE as f32;
 
-        // Roll-normalize ROI when head is tilted (clamped to +-35 deg for stability)
-        let roll_rad = roll_deg.clamp(-35.0, 35.0).to_radians();
+        // Roll-normalize ROI when head is tilted: Apple Vision `roll_deg` is CCW-positive,
+        // so negate into top-down image pixel coordinates to level the face upright!
+        let roll_rad = (-roll_deg).clamp(-35.0, 35.0).to_radians();
         let cos_r = roll_rad.cos();
         let sin_r = roll_rad.sin();
 
@@ -238,6 +240,9 @@ impl FaceMeshEngine {
 
         let a_is_img_left = center_a.x <= center_b.x;
         let eye_a = build_eye_from_mesh(
+            &frame.data,
+            w,
+            h,
             &pt,
             a_is_img_left,
             &EYE_A_CONTOUR,
@@ -248,6 +253,9 @@ impl FaceMeshEngine {
             iris_a_ring,
         );
         let eye_b = build_eye_from_mesh(
+            &frame.data,
+            w,
+            h,
             &pt,
             !a_is_img_left,
             &EYE_B_CONTOUR,
@@ -363,6 +371,9 @@ fn dist2(a: Point2D, b: Point2D) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 fn build_eye_from_mesh<F: Fn(usize) -> Point2D>(
+    bgra: &[u8],
+    w: usize,
+    h: usize,
     pt: &F,
     is_subject_right: bool,
     contour_idx: &[usize; 16],
@@ -392,14 +403,44 @@ fn build_eye_from_mesh<F: Fn(usize) -> Point2D>(
         y: (c0.y + c1.y + upper_mid.y + lower_mid.y) * 0.25,
     };
 
-    let iris = pt(iris_idx);
-    let iris_radius = iris_ring_idx
+    let contour: Vec<Point2D> = contour_idx.iter().map(|&i| pt(i)).collect();
+    let mp_iris = pt(iris_idx);
+    let mp_rad = iris_ring_idx
         .iter()
-        .map(|&i| dist2(pt(i), iris).sqrt())
+        .map(|&i| dist2(pt(i), mp_iris).sqrt())
         .sum::<f32>()
         / 4.0;
+    // Anatomical iris radius is reliably ~0.185 * eye_w (prevents outlier ring blowup!)
+    let anat_rad = (eye_w * 0.188).clamp(3.0, 22.0);
+    let mp_inside = crate::iris_tracker::point_in_polygon(mp_iris.x, mp_iris.y, &contour)
+        && dist2(mp_iris, center).sqrt() < eye_w * 0.34;
+    let iris_radius = if mp_inside && mp_rad > eye_w * 0.13 && mp_rad < eye_w * 0.24 {
+        (mp_rad * 0.6 + anat_rad * 0.4).clamp(3.0, 22.0)
+    } else {
+        anat_rad
+    };
 
-    let contour: Vec<Point2D> = contour_idx.iter().map(|&i| pt(i)).collect();
+    // Pixel-verified dark-iris centroid strictly inside the exact 16-pt MediaPipe eye polygon!
+    // Guarantees the iris NEVER drifts onto eyelids, eyebrows, or glasses frames!
+    let dark_iris = crate::iris_tracker::detect_iris_center(
+        bgra,
+        w,
+        h,
+        &contour,
+        center,
+        eye_w,
+        iris_radius,
+    );
+    let iris = match (dark_iris, mp_inside) {
+        (Some(d), true) if dist2(d, mp_iris).sqrt() < eye_w * 0.14 => Point2D {
+            x: d.x * 0.65 + mp_iris.x * 0.35,
+            y: d.y * 0.65 + mp_iris.y * 0.35,
+        },
+        (Some(d), _) => d,
+        (None, true) => mp_iris,
+        (None, false) => center,
+    };
+
     let fp6 = [
         pt(fp6_idx[0]),
         pt(fp6_idx[1]),
@@ -422,7 +463,7 @@ fn build_eye_from_mesh<F: Fn(usize) -> Point2D>(
         eye_w,
         ear,
         iris,
-        iris_radius: iris_radius.clamp(2.5, 24.0),
+        iris_radius,
     })
 }
 

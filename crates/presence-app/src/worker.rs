@@ -1,9 +1,11 @@
 use presence_ai::face_mesh::StudioFaceGeometry;
 use presence_ai::face_parsing::SemanticFaceMasks;
 use presence_ai::{BoundingBox, FaceTrackingResult, Point2D, ProcessTelemetry, StudioProcessor};
-use presence_capture::{CameraPermission, MacCaptureSession, RawFaceData, SecondaryCameraSession};
+use presence_capture::{
+    segment_person_ane, CameraPermission, MacCaptureSession, RawFaceData, SecondaryCameraSession,
+};
 use presence_gpu::VtFrameInterpolator;
-use presence_pipeline::{BackgroundMode, StudioConfig};
+use presence_pipeline::StudioConfig;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -250,7 +252,9 @@ impl StudioWorker {
                     }
 
                     capture.sync_hardware_controls(cfg.lock_hw_exposure, cfg.lock_hw_white_balance);
-                    capture.sync_segmentation(!has_rvm && cfg.bg_mode != BackgroundMode::Off, false);
+                    // Disable async capture-side segmentation so zero-lag synchronous ANE segmentation
+                    // runs directly on the exact frame in parallel with RVM ResNet50 below!
+                    capture.sync_segmentation(false, false);
 
                     let captured = capture.poll_frame();
 
@@ -260,16 +264,22 @@ impl StudioWorker {
                         let face = convert_face(&cap.face);
                         let run_vt = cfg.frame_gen_enabled && vt_interp.is_some();
 
-                        // 3-Way Parallel Overlap:
-                        // (478-pt Iris + DeepWarp -> Apple VideoToolbox ML) || RVM Matting || BiSeNet 19-Class
+                        // 4-Way Parallel Overlap on Apple Silicon:
+                        // (478-pt Optical Gaze -> Apple VT ML) || RVM ResNet50 || Apple ANE PersonSeg || BiSeNet
                         let (ai_out, (vt_mid_bgra, vt_interp_ms)) = processor
-                            .process_camera_stage_with_post_eye(&cap.frame, &face, &cfg, |eye_bgra| {
-                                if run_vt && let Some(vt) = vt_interp.as_mut() {
-                                    vt.push_and_interpolate(eye_bgra, w, h)
-                                } else {
-                                    (None, 0.0)
-                                }
-                            });
+                            .process_camera_stage_with_hooks(
+                                &cap.frame,
+                                &face,
+                                &cfg,
+                                |eye_bgra| {
+                                    if run_vt && let Some(vt) = vt_interp.as_mut() {
+                                        vt.push_and_interpolate(eye_bgra, w, h)
+                                    } else {
+                                        (None, 0.0)
+                                    }
+                                },
+                                || segment_person_ane(&cap.frame.data, w, h, false),
+                            );
 
                         let mask = ai_out.rvm_mask.or_else(|| {
                             cap.mask.map(|m| (m.width, m.height, m.data))

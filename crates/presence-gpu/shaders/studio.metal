@@ -369,9 +369,16 @@ kernel void synthesize_and_denoise(
         // Genuine Apple Silicon VideoToolbox ML interpolated frame (t = 0.5) — zero ghosting!
         result = mid_tex.sample(s, uv).rgb;
         if (p.bg_mode != 0u && p.bg_has_mask != 0u) {
-            float m_prev = mask_prev.sample(s, uv - 0.5 * flow_uv).r;
-            float m_curr = mask_curr.sample(s, uv + 0.5 * flow_uv).r;
-            alpha_raw = 0.5 * (m_prev + m_curr);
+            // Color-consistent temporal mask selection: prevents 50% double-vision ghost halos on
+            // fast-moving hands and head at 60 FPS by matching mid_tex pixels to prev vs curr!
+            float3 c_prev = prev_tex.sample(s, uv).rgb;
+            float3 c_curr = curr_tex.sample(s, uv).rgb;
+            float m_prev = mask_prev.sample(s, uv).r;
+            float m_curr = mask_curr.sample(s, uv).r;
+            float d_prev = length(result - c_prev);
+            float d_curr = length(result - c_curr);
+            float w_curr = smoothstep(-0.04, 0.04, d_prev - d_curr);
+            alpha_raw = mix(m_prev, m_curr, w_curr);
         }
     } else if (use_flow_interp) {
         // Automatic fallback: bidirectional motion-compensated optical flow synthesis
@@ -467,35 +474,56 @@ kernel void synthesize_and_denoise(
         result = clamp(float3(r_out, g_out, b_out), 0.0, 1.0);
     }
 
-    // Joint RGB-Guided Hair-Edge Matte Refinement (snaps RVM neural matte to crisp hair/collar edges!)
+    // True He et al. (2013) Linear-Model Fast Guided Filter (alpha = a * I + b) at FULL 1080p!
+    // Spans 13x13 full-res pixels (~3.5x3.5 mask texels) to snap curly hair strands, glasses rims,
+    // and moving fingers to exact sub-pixel 1080p edges WITHOUT choking soft hair alpha!
     float alpha_final = alpha_raw;
     if (p.bg_mode != 0u && p.bg_has_mask != 0u && p.bg_edge_refine > 0.02) {
-        if (alpha_raw > 0.015 && alpha_raw < 0.985) {
-            float3 c_guide = result;
-            float sum_a = 0.0;
-            float sum_w = 0.0;
-            float inv_2sc2 = 1.0 / (2.0 * 0.085 * 0.085);
+        if (alpha_raw > 0.008 && alpha_raw < 0.992) {
+            float mean_I = 0.0;
+            float mean_p = 0.0;
+            float mean_Ip = 0.0;
+            float mean_II = 0.0;
+            float w_tot = 0.0;
             for (int dy = -2; dy <= 2; dy++) {
                 for (int dx = -2; dx <= 2; dx++) {
-                    float2 nuv = uv + float2(dx, dy) * inv_src * 1.5;
+                    float2 nuv = uv + float2(dx, dy) * inv_src * 3.0;
                     float3 n_col = use_vt_mid
                         ? mid_tex.sample(s, nuv).rgb
                         : curr_tex.sample(s, nuv).rgb;
-                    float n_a = use_vt_mid
-                        ? 0.5 * (mask_prev.sample(s, nuv).r + mask_curr.sample(s, nuv).r)
-                        : mask_curr.sample(s, nuv).r;
-                    float dc2 = dot(n_col - c_guide, n_col - c_guide);
-                    float sp = exp(-0.18 * float(dx * dx + dy * dy));
-                    float w_g = sp * exp(-dc2 * inv_2sc2);
-                    sum_a += n_a * w_g;
-                    sum_w += w_g;
+                    float I_n = luma(n_col);
+                    float p_n = mask_curr.sample(s, nuv).r;
+                    if (use_vt_mid) {
+                        float3 np_col = prev_tex.sample(s, nuv).rgb;
+                        float3 nc_col = curr_tex.sample(s, nuv).rgb;
+                        float mp_n = mask_prev.sample(s, nuv).r;
+                        float wc_n = smoothstep(-0.04, 0.04, length(n_col - np_col) - length(n_col - nc_col));
+                        p_n = mix(mp_n, p_n, wc_n);
+                    }
+                    float wt = exp(-0.14 * float(dx * dx + dy * dy));
+                    mean_I  += I_n * wt;
+                    mean_p  += p_n * wt;
+                    mean_Ip += (I_n * p_n) * wt;
+                    mean_II += (I_n * I_n) * wt;
+                    w_tot   += wt;
                 }
             }
-            float guided_a = sum_a / max(sum_w, 1e-5);
-            alpha_final = mix(alpha_raw, guided_a, clamp(p.bg_edge_refine, 0.0, 1.0));
+            float inv_w = 1.0 / max(w_tot, 1e-5);
+            mean_I  *= inv_w;
+            mean_p  *= inv_w;
+            mean_Ip *= inv_w;
+            mean_II *= inv_w;
+
+            float var_I = max(mean_II - mean_I * mean_I, 0.0);
+            float cov_Ip = mean_Ip - mean_I * mean_p;
+            float eps = 0.0018;
+            float a_lin = cov_Ip / (var_I + eps);
+            float b_lin = mean_p - a_lin * mean_I;
+            float guided_a = clamp(a_lin * luma(result) + b_lin, 0.0, 1.0);
+            alpha_final = mix(alpha_raw, guided_a, clamp(p.bg_edge_refine * 0.88, 0.0, 0.90));
         }
-        float choke = mix(0.02, 0.09, p.bg_edge_refine);
-        alpha_final = smoothstep(choke, 1.0 - choke * 0.65, alpha_final);
+        // Only suppress tiny <2% residual background noise floor — preserve 100% of soft wispy hair!
+        alpha_final = smoothstep(0.015, 0.985, alpha_final);
     }
 
     clean_tex.write(float4(result, alpha_final), gid);
@@ -531,22 +559,52 @@ kernel void prepare_gimbal_frame(
     float3 rgb = c4.rgb;
     float alpha = clamp(c4.a, 0.0, 1.0);
 
-    // Foreground edge color decontamination (Despill) before 4K MetalFX upscaling
+    // True Closed-Form Optical Background Color Unmixing + Multi-Step Inward Foreground Estimation!
+    // Mathematically removes bright sunlit window / white room wall color from curly hair strands
+    // BEFORE 4K MetalFX upscaling so hair has ZERO bright/grey halo over dark replacement studios!
     if (p.bg_mode >= 2u && p.bg_has_mask != 0u && p.bg_edge_refine > 0.05 &&
-        alpha > 0.02 && alpha < 0.94) {
+        alpha > 0.015 && alpha < 0.96) {
         float2 inv_s = 1.0 / float2(p.src_w, p.src_h);
-        float a_r = clean_tex.sample(s, src_uv + float2( inv_s.x, 0.0)).a;
-        float a_l = clean_tex.sample(s, src_uv + float2(-inv_s.x, 0.0)).a;
-        float a_d = clean_tex.sample(s, src_uv + float2(0.0,  inv_s.y)).a;
-        float a_u = clean_tex.sample(s, src_uv + float2(0.0, -inv_s.y)).a;
+        float a_r = clean_tex.sample(s, src_uv + float2( inv_s.x * 2.0, 0.0)).a;
+        float a_l = clean_tex.sample(s, src_uv + float2(-inv_s.x * 2.0, 0.0)).a;
+        float a_d = clean_tex.sample(s, src_uv + float2(0.0,  inv_s.y * 2.0)).a;
+        float a_u = clean_tex.sample(s, src_uv + float2(0.0, -inv_s.y * 2.0)).a;
         float2 grad = float2(a_r - a_l, a_d - a_u);
         float g_len = length(grad);
-        if (g_len > 0.02) {
+        if (g_len > 0.015) {
             float2 inward = grad / g_len;
-            float4 inner = clean_tex.sample(s, src_uv + inward * inv_s * 3.0);
-            if (inner.a > alpha + 0.08) {
-                float despill = (1.0 - alpha) * p.bg_edge_refine * 0.78;
-                rgb = mix(rgb, inner.rgb, clamp(despill, 0.0, 0.82));
+            // Search inward for pure solid foreground color (hair/shoulder)
+            float3 f_in = rgb;
+            bool found_fg = false;
+            for (int st = 1; st <= 4; st++) {
+                float4 s_in = clean_tex.sample(s, src_uv + inward * inv_s * (float(st) * 3.5));
+                if (s_in.a > 0.90) {
+                    f_in = s_in.rgb;
+                    found_fg = true;
+                    break;
+                }
+            }
+            // Search outward for pure room background color (window/wall)
+            float3 b_out = rgb;
+            bool found_bg = false;
+            for (int st = 1; st <= 4; st++) {
+                float4 s_out = clean_tex.sample(s, src_uv - inward * inv_s * (float(st) * 3.5));
+                if (s_out.a < 0.08) {
+                    b_out = s_out.rgb;
+                    found_bg = true;
+                    break;
+                }
+            }
+            if (found_bg && found_fg) {
+                // Closed-form compositing inversion: F = (C - (1 - a) * B) / a
+                float3 f_unmix = clamp((rgb - (1.0 - alpha) * b_out) / max(alpha, 0.30), 0.0, 1.0);
+                // Smoothly anchor very wispy (<0.45) strands to clean inward hair color so noise never amplifies
+                float3 f_clean = mix(f_unmix, f_in, smoothstep(0.65, 0.12, alpha));
+                float despill_w = (1.0 - alpha) * clamp(p.bg_edge_refine, 0.0, 1.0);
+                rgb = mix(rgb, f_clean, clamp(despill_w * 0.95, 0.0, 0.95));
+            } else if (found_fg) {
+                float despill_w = (1.0 - alpha) * clamp(p.bg_edge_refine, 0.0, 1.0) * 0.85;
+                rgb = mix(rgb, f_in, clamp(despill_w, 0.0, 0.88));
             }
         }
     }
