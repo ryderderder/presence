@@ -1,4 +1,7 @@
 pub mod lut;
+pub mod vt_interp;
+
+pub use vt_interp::VtFrameInterpolator;
 
 use lut::CubeLut3D;
 use std::ffi::{CStr, CString};
@@ -31,6 +34,7 @@ pub struct MetalStudioParams {
     pub motion_sensitivity: f32,
     pub denoise_strength: f32,
     pub frame_gen_active: u32,
+    pub has_vt_mid: u32,
 
     pub upscale_sharpness: f32,
     pub skin_protection: f32,
@@ -87,6 +91,7 @@ impl Default for MetalStudioParams {
             motion_sensitivity: 1.0,
             denoise_strength: 0.45,
             frame_gen_active: 1,
+            has_vt_mid: 0,
             upscale_sharpness: 0.65,
             skin_protection: 0.80,
             micro_grain: 0.15,
@@ -138,6 +143,7 @@ mod ffi {
         ) -> *mut c_void;
         pub fn presence_gpu_destroy(handle: *mut c_void);
         pub fn presence_gpu_device_name(handle: *mut c_void, out_buf: *mut c_char, buf_len: u32);
+        pub fn presence_gpu_metalfx_active(handle: *mut c_void) -> bool;
         pub fn presence_gpu_upload_lut(
             handle: *mut c_void,
             rgba32f: *const f32,
@@ -150,6 +156,7 @@ mod ffi {
         pub fn presence_gpu_push_frame(
             handle: *mut c_void,
             processed_bgra: *const u8,
+            mid_bgra: *const u8,
             raw_bgra: *const u8,
             w: u32,
             h: u32,
@@ -232,6 +239,17 @@ impl MetalStudioEngine {
         self.has_frame
     }
 
+    pub fn metalfx_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::presence_gpu_metalfx_active(self.handle)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     pub fn push_person_mask(&mut self, mask_r8: &[u8], width: u32, height: u32) {
         if mask_r8.len() < (width * height) as usize || width == 0 || height == 0 {
             return;
@@ -262,6 +280,7 @@ impl MetalStudioEngine {
     pub fn push_source_frame(
         &mut self,
         processed_bgra: &[u8],
+        mid_bgra: Option<&[u8]>,
         raw_bgra: &[u8],
         width: u32,
         height: u32,
@@ -271,12 +290,17 @@ impl MetalStudioEngine {
         if processed_bgra.len() < needed || raw_bgra.len() < needed {
             return 0.0;
         }
+        let mid_ptr = match mid_bgra {
+            Some(m) if m.len() >= needed => m.as_ptr(),
+            _ => std::ptr::null(),
+        };
         self.has_frame = true;
         #[cfg(target_os = "macos")]
         unsafe {
             ffi::presence_gpu_push_frame(
                 self.handle,
                 processed_bgra.as_ptr(),
+                mid_ptr,
                 raw_bgra.as_ptr(),
                 width,
                 height,
@@ -285,6 +309,7 @@ impl MetalStudioEngine {
         }
         #[cfg(not(target_os = "macos"))]
         {
+            let _ = mid_ptr;
             0.0
         }
     }
@@ -398,14 +423,37 @@ mod tests {
     #[test]
     fn metal_4k_upscale_optical_flow_and_color_grading_benchmark() {
         let mut gpu = MetalStudioEngine::new().expect("Metal GPU should initialize");
+        let mut vt = VtFrameInterpolator::new().expect("VideoToolbox ML Frame Gen should be supported on Apple Silicon");
         let src_w = 1920u32;
         let src_h = 1080u32;
         let f0 = make_shifted_test_frame(src_w, src_h, 0);
-        let f1 = make_shifted_test_frame(src_w, src_h, 12);
+        let f1 = make_shifted_test_frame(src_w, src_h, 16);
+        let f2 = make_shifted_test_frame(src_w, src_h, 32);
 
-        let flow0 = gpu.push_source_frame(&f0, &f0, src_w, src_h, true);
-        let flow1 = gpu.push_source_frame(&f1, &f1, src_w, src_h, true);
-        println!("Optical flow 1080p pyramid GPU time: warmup={:.2}ms, steady={:.2}ms", flow0, flow1);
+        let (mid0, vt_ms0) = vt.push_and_interpolate(&f0, src_w, src_h);
+        assert!(mid0.is_none(), "first frame seeds VT history");
+        let (mid1, vt_ms1) = vt.push_and_interpolate(&f1, src_w, src_h);
+        let (mid2, vt_ms2) = vt.push_and_interpolate(&f2, src_w, src_h);
+        println!(
+            "Apple VideoToolbox ML 1080p Frame Gen: seed={:.2}ms, warmup={:.2}ms, steady={:.2}ms",
+            vt_ms0, vt_ms1, vt_ms2
+        );
+        let mid_buf = mid2.expect("VT ML should synthesize midpoint frame");
+        assert!(mid1.is_some());
+        assert_eq!(mid_buf.len(), (src_w * src_h * 4) as usize);
+
+        // Verify VT ML midpoint frame is bright and visibly shifted from f2 (not black or copy)
+        let diff_mid_vs_curr = mid_buf
+            .chunks_exact(4)
+            .zip(f2.chunks_exact(4))
+            .filter(|(a, b)| a[2].abs_diff(b[2]) > 20)
+            .count();
+        println!("VT ML midpoint vs curr differing pixels: {}", diff_mid_vs_curr);
+        assert!(diff_mid_vs_curr > 1000, "VT ML mid frame should interpolate motion cleanly");
+
+        let flow0 = gpu.push_source_frame(&f1, None, &f1, src_w, src_h, true);
+        let flow1 = gpu.push_source_frame(&f2, Some(&mid_buf), &f2, src_w, src_h, true);
+        println!("Metal temporal flow warmup={:.2}ms, steady={:.2}ms", flow0, flow1);
 
         let mut params = MetalStudioParams {
             src_w,
@@ -414,7 +462,7 @@ mod tests {
             out_h: 2160,
             preview_w: 1280,
             preview_h: 720,
-            interp_alpha: 0.5,
+            interp_alpha: 0.4, // selects genuine Apple VT ML midTex
             frame_gen_active: 1,
             denoise_strength: 0.45,
             upscale_sharpness: 0.70,
@@ -427,7 +475,14 @@ mod tests {
 
         let _ = gpu.render_preview(params);
         let (preview_mid, render_4k_ms) = gpu.render_preview(params);
-        println!("Full 4K UHD (3840x2160) EASU+CAS+Color+Preview GPU time: {:.2}ms", render_4k_ms);
+        assert!(
+            gpu.metalfx_active(),
+            "Apple MetalFX Spatial Scaler must be active for 1080p -> 4K UHD!"
+        );
+        println!(
+            "Full 4K UHD (3840x2160) Apple MetalFX Spatial + CAS + Filmic Grade + Preview GPU time: {:.2}ms",
+            render_4k_ms
+        );
         assert_eq!(preview_mid.len(), (1280 * 720 * 4) as usize);
 
         let (fw, fh, full_4k) = gpu
@@ -436,14 +491,14 @@ mod tests {
         assert_eq!((fw, fh), (3840, 2160));
         assert_eq!(full_4k.len(), (3840 * 2160 * 4) as usize);
 
-        params.interp_alpha = 1.0;
+        params.interp_alpha = 1.0; // selects currTex
         let (preview_end, _) = gpu.render_preview(params);
         let diff_px = preview_mid
             .chunks_exact(4)
             .zip(preview_end.chunks_exact(4))
             .filter(|(a, b)| a[2].abs_diff(b[2]) > 15)
             .count();
-        assert!(diff_px > 500);
+        assert!(diff_px > 500, "VT ML mid frame and curr frame must visibly differ");
     }
 
     #[test]
@@ -473,7 +528,7 @@ mod tests {
                 }
             }
         }
-        gpu.push_source_frame(&fg, &fg, w, h, false);
+        gpu.push_source_frame(&fg, None, &fg, w, h, false);
         gpu.push_person_mask(&mask, w, h);
 
         // 1. Test Chroma Key Green removal (bg_mode=2, bg_removal_style=2)

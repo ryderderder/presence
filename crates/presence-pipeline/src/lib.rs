@@ -40,13 +40,6 @@ impl LatencyMetrics {
     }
 }
 
-/// Eye-contact synthesis engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EyeContactEngine {
-    NeuralDeepWarp,
-    RigidIris,
-}
-
 /// Studio gimbal framing preset for Face Tracking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FramingPreset {
@@ -175,9 +168,8 @@ impl BackgroundRemovalStyle {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StudioConfig {
-    // Eye Contact
+    // Eye Contact (MediaPipe 478-pt Iris + DeepWarp CoreML)
     pub eye_contact_enabled: bool,
-    pub eye_contact_engine: EyeContactEngine,
     pub eye_contact_strength: f32,
     pub eye_vertical_lift: f32,
     pub eye_horizontal_bias: f32,
@@ -188,7 +180,7 @@ pub struct StudioConfig {
     pub auto_level_horizon: bool,
     pub auto_frame_smoothing: f32,
 
-    // Studio Background Engine (Blur / Removal / Multi-Media Replacement)
+    // Studio Background Engine (RVM Recurrent Matting + Metal DSLR Bokeh / Removal / Multi-Media Replace)
     pub bg_mode: BackgroundMode,
     pub bg_removal_style: BackgroundRemovalStyle,
     /// Aperture bokeh radius for Blur mode (also optional soft depth-of-field on Replace media).
@@ -197,8 +189,6 @@ pub struct StudioConfig {
     pub bg_edge_refine: f32,
     /// Subtle studio ambient light wrap from replacement background onto silhouette fringe.
     pub bg_light_wrap: f32,
-    /// True uses Apple Vision Accurate segmentation (ultra-fine hair); false uses Balanced (faster).
-    pub bg_ultra_quality: bool,
     /// Path to active PNG, JPEG, WebP, animated GIF, or MP4/MOV video background.
     pub bg_media_path: Option<String>,
 
@@ -245,7 +235,6 @@ impl Default for StudioConfig {
     fn default() -> Self {
         Self {
             eye_contact_enabled: true,
-            eye_contact_engine: EyeContactEngine::NeuralDeepWarp,
             eye_contact_strength: 1.0,
             eye_vertical_lift: 0.14,
             eye_horizontal_bias: 0.0,
@@ -260,7 +249,6 @@ impl Default for StudioConfig {
             bg_blur_strength: 0.65,
             bg_edge_refine: 0.80,
             bg_light_wrap: 0.35,
-            bg_ultra_quality: false,
             bg_media_path: None,
 
             upscale_resolution: UpscaleResolution::Uhd4K,
@@ -494,6 +482,8 @@ mod tests {
                 "builtin": false,
                 "config": {
                     "eye_contact_enabled": true,
+                    "eye_contact_engine": "RigidIris",
+                    "bg_ultra_quality": true,
                     "mirror_camera": true
                 }
             }]

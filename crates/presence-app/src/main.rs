@@ -1,18 +1,19 @@
 mod media;
 mod ui;
+mod worker;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use image::{Frame, RgbaImage};
 use media::BackgroundMediaManager;
-use presence_ai::{BoundingBox, FaceTrackingResult, Point2D, ProcessTelemetry, StudioProcessor};
+use presence_ai::{gimbal::StudioGimbal, FaceTrackingResult, ProcessTelemetry};
 use presence_capture::{
-    pick_background_media_file, CameraDevice, CameraPermission, MacCaptureSession, RawFaceData,
+    pick_background_media_file, CameraDevice, CameraPermission, MacCaptureSession,
 };
 use presence_gpu::{lut::CubeLut3D, MetalStudioEngine, MetalStudioParams};
 use presence_pipeline::{
-    BackgroundMode, BackgroundRemovalStyle, ColorPreset, EyeContactEngine, FramingPreset,
-    LatencyMetrics, ProfileStore, StudioConfig, UpscaleResolution,
+    BackgroundMode, BackgroundRemovalStyle, ColorPreset, FramingPreset, LatencyMetrics,
+    ProfileStore, StudioConfig, UpscaleResolution,
 };
 use smallvec::smallvec;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use ui::{
     dock_pill, feature_body, feature_card, feature_header, section_label, segmented_item,
     segmented_track, studio_slider, theme, toggle_switch,
 };
+use worker::StudioWorker;
 
 const PREVIEW_W: u32 = 1280;
 const PREVIEW_H: u32 = 720;
@@ -45,8 +47,8 @@ struct PresenceApp {
     telemetry: ProcessTelemetry,
     devices: Vec<CameraDevice>,
     active_device_idx: usize,
-    capture: MacCaptureSession,
-    processor: StudioProcessor,
+    worker: StudioWorker,
+    gimbal: StudioGimbal,
     gpu: Option<MetalStudioEngine>,
     bg_media: BackgroundMediaManager,
     current_image: Option<Arc<RenderImage>>,
@@ -71,11 +73,8 @@ struct PresenceApp {
 impl PresenceApp {
     fn new(cx: &mut Context<Self>) -> Self {
         let devices = MacCaptureSession::list_devices();
-        let mut capture = MacCaptureSession::new();
-        let first_id = devices.first().map(|d| d.id.as_str());
-        capture.start(first_id);
+        let first_id = devices.first().map(|d| d.id.clone());
 
-        let processor = StudioProcessor::new();
         let mut gpu = match MetalStudioEngine::new() {
             Ok(engine) => Some(engine),
             Err(e) => {
@@ -86,10 +85,6 @@ impl PresenceApp {
 
         let profiles = ProfileStore::load();
         let mut config = profiles.active_profile().config.clone();
-        if !processor.has_neural_model() {
-            config.eye_contact_engine = EyeContactEngine::RigidIris;
-        }
-        let neural_backend = processor.neural_backend.clone();
 
         let available_luts = discover_lut_files();
         let mut active_lut_idx = None;
@@ -119,6 +114,9 @@ impl PresenceApp {
                 config.bg_media_path = Some(path.to_string_lossy().into_owned());
             }
         }
+
+        let worker = StudioWorker::start(first_id, config.clone());
+        let neural_backend = worker.neural_backend();
 
         let last_nonzero_bg_mode = if config.bg_mode != BackgroundMode::Off {
             config.bg_mode
@@ -154,8 +152,8 @@ impl PresenceApp {
             },
             devices,
             active_device_idx: 0,
-            capture,
-            processor,
+            worker,
+            gimbal: StudioGimbal::new(),
             gpu,
             bg_media,
             current_image: None,
@@ -191,6 +189,7 @@ impl PresenceApp {
 
     fn mark_changed(&mut self) {
         self.needs_rerender = true;
+        self.worker.update_config(&self.config);
     }
 
     fn is_dirty(&self) -> bool {
@@ -261,9 +260,6 @@ impl PresenceApp {
         if index < self.profiles.profiles.len() {
             self.profiles.active_index = index;
             self.config = self.profiles.profiles[index].config.clone();
-            if !self.processor.has_neural_model() {
-                self.config.eye_contact_engine = EyeContactEngine::RigidIris;
-            }
             if self.config.bg_mode != BackgroundMode::Off {
                 self.last_nonzero_bg_mode = self.config.bg_mode;
             }
@@ -279,7 +275,7 @@ impl PresenceApp {
             }
             self.profiles.save();
             self.profiles_open = false;
-            self.needs_rerender = true;
+            self.mark_changed();
             let name = self.profiles.active_profile().name.clone();
             self.set_toast(format!("Loaded \"{}\"", name));
         }
@@ -374,17 +370,17 @@ impl PresenceApp {
         }
         self.active_device_idx = (self.active_device_idx + 1) % self.devices.len();
         let id = self.devices[self.active_device_idx].id.clone();
-        self.capture.start(Some(&id));
+        self.worker.switch_camera(Some(id));
         let name = self.devices[self.active_device_idx].name.clone();
         self.set_toast(format!("Switched to {}", name));
     }
 
     fn calibrate_camera_gaze(&mut self) {
-        if let Some([ox, oy]) = self.processor.current_eye_offset_norm() {
+        if let Some([ox, oy]) = self.worker.current_eye_offset_norm() {
             self.config.eye_horizontal_bias = ox.clamp(-0.30, 0.30);
             self.config.eye_vertical_lift = (-oy).clamp(-0.20, 0.32);
             self.calibrated = true;
-            self.needs_rerender = true;
+            self.mark_changed();
             self.set_toast("Calibrated to camera lens");
         }
     }
@@ -393,7 +389,7 @@ impl PresenceApp {
         self.config.eye_horizontal_bias = 0.0;
         self.config.eye_vertical_lift = 0.14;
         self.calibrated = false;
-        self.needs_rerender = true;
+        self.mark_changed();
         self.set_toast("Reset eye calibration");
     }
 
@@ -465,13 +461,6 @@ impl PresenceApp {
             self.status_toast = None;
         }
 
-        self.capture
-            .sync_hardware_controls(self.config.lock_hw_exposure, self.config.lock_hw_white_balance);
-        self.capture.sync_segmentation(
-            self.config.bg_mode != BackgroundMode::Off,
-            self.config.bg_ultra_quality,
-        );
-
         let mut bg_media_updated = false;
         if self.config.bg_mode == BackgroundMode::Replace
             && let Some((mw, mh, bgra)) = self.bg_media.poll_next_frame()
@@ -482,43 +471,44 @@ impl PresenceApp {
         }
 
         let mut got_new_camera_frame = false;
-        if let Some(captured) = self.capture.poll_frame() {
+        if let Some(packet) = self.worker.take_latest_packet() {
             got_new_camera_frame = true;
-            self.src_w = captured.frame.width;
-            self.src_h = captured.frame.height;
+            self.src_w = packet.width;
+            self.src_h = packet.height;
             self.metrics.src_width = self.src_w;
             self.metrics.src_height = self.src_h;
-            self.metrics.source_fps = captured.source_fps;
-            self.metrics.capture_ms = captured.capture_ms;
-            self.metrics.vision_ms = captured.face.ai_ms;
-            self.metrics.seg_ms = captured.face.seg_ms;
-            self.source_period_s = (1.0 / captured.source_fps.max(10.0)).clamp(0.015, 0.10);
-            self.last_source_arrival = Some(now);
+            self.metrics.source_fps = packet.source_fps;
+            self.metrics.capture_ms = packet.capture_ms;
+            self.metrics.vision_ms = packet.vision_ms;
+            self.metrics.seg_ms = packet.telemetry.seg_ms;
+            self.metrics.gaze_ms = packet.telemetry.gaze_ms;
+            self.source_period_s = (1.0 / packet.source_fps.max(10.0)).clamp(0.015, 0.10);
+            self.last_source_arrival = Some(packet.arrived_at);
 
-            let face = convert_face(&captured.face);
-            self.last_face = face.clone();
-
-            let (eye_bgra, eye_telemetry) =
-                self.processor
-                    .process_eye_contact_stage(&captured.frame, &face, &self.config);
-            self.metrics.gaze_ms = eye_telemetry.gaze_ms;
-            self.telemetry = eye_telemetry;
+            self.last_face = packet.face;
+            self.telemetry = packet.telemetry;
 
             if let Some(gpu) = &mut self.gpu {
-                if let Some(mask) = &captured.mask {
-                    gpu.push_person_mask(&mask.data, mask.width, mask.height);
+                if let Some((mw, mh, mask_data)) = &packet.mask {
+                    gpu.push_person_mask(mask_data, *mw, *mh);
                 }
-                let need_flow = self.config.frame_gen_enabled
-                    || self.config.denoise_strength > 0.01
-                    || self.config.bg_mode != BackgroundMode::Off;
+                let has_vt_mid = packet.vt_mid_bgra.is_some();
+                let need_flow = self.config.denoise_strength > 0.01
+                    || self.config.bg_mode != BackgroundMode::Off
+                    || (self.config.frame_gen_enabled && !has_vt_mid);
                 let flow_ms = gpu.push_source_frame(
-                    &eye_bgra,
-                    &captured.frame.data,
+                    &packet.eye_bgra,
+                    packet.vt_mid_bgra.as_deref(),
+                    &packet.raw_bgra,
                     self.src_w,
                     self.src_h,
                     need_flow,
                 );
-                self.metrics.flow_ms = flow_ms;
+                self.metrics.flow_ms = if has_vt_mid {
+                    packet.vt_interp_ms
+                } else {
+                    flow_ms
+                };
             }
         }
 
@@ -535,8 +525,8 @@ impl PresenceApp {
         self.needs_rerender = false;
 
         let gimbal = self
-            .processor
-            .update_gimbal(&self.last_face, &self.config, tick_dt);
+            .gimbal
+            .update(&self.last_face, &self.config, tick_dt);
         self.telemetry.gimbal_zoom = gimbal.zoom;
 
         let (interp_alpha, fg_latency_ms) = if self.config.frame_gen_enabled {
@@ -580,6 +570,7 @@ impl PresenceApp {
             motion_sensitivity: self.config.motion_sensitivity,
             denoise_strength: self.config.denoise_strength,
             frame_gen_active: u32::from(self.config.frame_gen_enabled),
+            has_vt_mid: 0,
             upscale_sharpness: self.config.upscale_sharpness,
             skin_protection: self.config.skin_protection,
             micro_grain: self.config.micro_grain,
@@ -641,8 +632,7 @@ impl PresenceApp {
             self.metrics.gpu_render_ms = gpu_render_ms;
             self.metrics.frame_gen_latency_ms = fg_latency_ms;
             self.metrics.total_ms = self.metrics.capture_ms
-                + self.metrics.gaze_ms
-                + self.metrics.flow_ms
+                + self.telemetry.ai_wall_ms
                 + gpu_render_ms
                 + fg_latency_ms;
 
@@ -692,40 +682,6 @@ fn discover_lut_files() -> Vec<PathBuf> {
     }
     found.sort();
     found
-}
-
-fn convert_face(raw: &RawFaceData) -> FaceTrackingResult {
-    let left_eye_contour = raw.left_eye_pts[..raw.left_eye_count]
-        .iter()
-        .map(|p| Point2D { x: p.x, y: p.y })
-        .collect();
-    let right_eye_contour = raw.right_eye_pts[..raw.right_eye_count]
-        .iter()
-        .map(|p| Point2D { x: p.x, y: p.y })
-        .collect();
-
-    FaceTrackingResult {
-        face_detected: raw.face_detected,
-        face_bounds: BoundingBox {
-            x: raw.face_x,
-            y: raw.face_y,
-            width: raw.face_w,
-            height: raw.face_h,
-        },
-        left_eye_contour,
-        right_eye_contour,
-        left_pupil: raw.has_left_pupil.then_some(Point2D {
-            x: raw.left_pupil.x,
-            y: raw.left_pupil.y,
-        }),
-        right_pupil: raw.has_right_pupil.then_some(Point2D {
-            x: raw.right_pupil.x,
-            y: raw.right_pupil.y,
-        }),
-        yaw_deg: raw.yaw_deg,
-        pitch_deg: raw.pitch_deg,
-        roll_deg: raw.roll_deg,
-    }
 }
 
 impl Render for PresenceApp {
@@ -967,7 +923,7 @@ impl Render for PresenceApp {
 
             stage
         } else {
-            let status_msg = match self.capture.permission {
+            let status_msg = match self.worker.permission() {
                 CameraPermission::Denied => {
                     "Camera access denied. Enable Presence in System Settings → Privacy & Security → Camera."
                 }
@@ -1406,28 +1362,7 @@ impl Render for PresenceApp {
                                 cx.notify();
                             }))
                         },
-                    ))
-                    .child(
-                        segmented_track()
-                            .child(segmented_item(
-                                "matte-fast",
-                                "Fast Matte",
-                                !cfg.bg_ultra_quality,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.bg_ultra_quality = false;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(segmented_item(
-                                "matte-ultra",
-                                "Ultra Hair Matte",
-                                cfg.bg_ultra_quality,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.bg_ultra_quality = true;
-                                    cx.notify();
-                                }),
-                            )),
-                    );
+                    ));
             }
             bg_card = bg_card.child(body);
         }
@@ -1435,14 +1370,22 @@ impl Render for PresenceApp {
         // ================= 2. 4K UPSCALING ACCORDION =================
         let up_open = self.open_section == OpenSection::Upscaling;
         let up_on = cfg.upscale_resolution != UpscaleResolution::Native;
+        let metalfx_on = self.gpu.as_ref().is_some_and(|g| g.metalfx_active());
         let mut upscale_card = feature_card(up_open, up_on).child(feature_header(
             "hdr-upscale",
             "4K Cinema Upscaling",
-            format!(
-                "{} · Sharp {:.0}%",
-                cfg.upscale_resolution.label(),
-                cfg.upscale_sharpness * 100.0
-            ),
+            if up_on && metalfx_on {
+                format!(
+                    "{} · MetalFX",
+                    cfg.upscale_resolution.label()
+                )
+            } else {
+                format!(
+                    "{} · Sharp {:.0}%",
+                    cfg.upscale_resolution.label(),
+                    cfg.upscale_sharpness * 100.0
+                )
+            },
             up_open,
             up_on,
             cx.listener(|this, _, _, cx| {
@@ -1626,14 +1569,19 @@ impl Render for PresenceApp {
         ));
 
         if fg_open {
-            let body = feature_body()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::text_muted())
-                        .child("Optical-flow motion synthesis doubles 30 FPS webcams to smooth 60 FPS."),
-                )
-                .child(
+            let vt_ml = self.worker.vt_ml_supported();
+            let mut body = feature_body().child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(if vt_ml {
+                        "Apple VideoToolbox ML synthesizes crisp 60 FPS motion frames on Apple Silicon."
+                    } else {
+                        "Optical-flow motion synthesis doubles 30 FPS webcams to smooth 60 FPS."
+                    }),
+            );
+            if !vt_ml {
+                body = body.child(
                     div()
                         .flex()
                         .flex_col()
@@ -1678,6 +1626,7 @@ impl Render for PresenceApp {
                                 )),
                         ),
                 );
+            }
             fg_card = fg_card.child(body);
         }
 
@@ -1962,6 +1911,7 @@ impl Render for PresenceApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.config.lock_hw_exposure = !this.config.lock_hw_exposure;
+                                    this.mark_changed();
                                     cx.notify();
                                 }))
                                 .child(if cfg.lock_hw_exposure {
@@ -1992,6 +1942,7 @@ impl Render for PresenceApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.config.lock_hw_white_balance =
                                         !this.config.lock_hw_white_balance;
+                                    this.mark_changed();
                                     cx.notify();
                                 }))
                                 .child(if cfg.lock_hw_white_balance {
@@ -2010,10 +1961,7 @@ impl Render for PresenceApp {
             "hdr-eye",
             "Eye Contact",
             if cfg.eye_contact_enabled {
-                match cfg.eye_contact_engine {
-                    EyeContactEngine::NeuralDeepWarp => "Neural CoreML".to_string(),
-                    EyeContactEngine::RigidIris => "Rigid Iris".to_string(),
-                }
+                format!("478-pt Neural · {:.0}%", cfg.eye_contact_strength * 100.0)
             } else {
                 "Off".to_string()
             },
@@ -2036,29 +1984,6 @@ impl Render for PresenceApp {
 
         if eye_open {
             let body = feature_body()
-                .child(
-                    segmented_track()
-                        .child(segmented_item(
-                            "eng-neural",
-                            "Neural CoreML",
-                            cfg.eye_contact_engine == EyeContactEngine::NeuralDeepWarp,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.eye_contact_engine = EyeContactEngine::NeuralDeepWarp;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "eng-iris",
-                            "Rigid Iris",
-                            cfg.eye_contact_engine == EyeContactEngine::RigidIris,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.eye_contact_engine = EyeContactEngine::RigidIris;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        )),
-                )
                 .child(studio_slider(
                     "sl-eye-str",
                     "Correction Strength",
@@ -2385,9 +2310,9 @@ impl Render for PresenceApp {
                                 div()
                                     .text_color(theme::text_muted())
                                     .child(format!(
-                                        "GPU {:.1}ms · ANE {:.1}ms",
+                                        "GPU {:.1}ms · AI {:.1}ms",
                                         self.metrics.gpu_render_ms,
-                                        self.metrics.gaze_ms + self.metrics.seg_ms
+                                        self.telemetry.ai_wall_ms
                                     )),
                             ),
                     ),
@@ -2481,7 +2406,23 @@ impl Render for PresenceApp {
                                     .child(
                                         div()
                                             .text_color(theme::text_muted())
-                                            .child(self.telemetry.neural_backend.clone()),
+                                            .child({
+                                                let mut tags = Vec::new();
+                                                if metalfx_on {
+                                                    tags.push("MetalFX");
+                                                }
+                                                if self.worker.vt_ml_supported() {
+                                                    tags.push("VT ML");
+                                                }
+                                                let ai = self.worker.neural_backend();
+                                                if tags.is_empty() {
+                                                    ai
+                                                } else if ai.is_empty() {
+                                                    tags.join(" · ")
+                                                } else {
+                                                    format!("{} · {}", tags.join(" · "), ai)
+                                                }
+                                            }),
                                     ),
                             ),
                     ),

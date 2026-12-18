@@ -1,15 +1,34 @@
+pub mod face_mesh;
 pub mod gimbal;
 pub mod iris_tracker;
 pub mod neural_gaze;
+pub mod rvm_matting;
 
+use face_mesh::FaceMeshEngine;
 use gimbal::StudioGimbal;
 use iris_tracker::{analyze_eye, apply_rigid_iris, smoothstep, EyeGeometry, OneEuro2D};
 use neural_gaze::NeuralGazeEngine;
-use presence_pipeline::{EyeContactEngine, StageTimer, StudioConfig, VideoFrame};
+use ort::environment::Environment;
+use presence_pipeline::{BackgroundMode, StageTimer, StudioConfig, VideoFrame};
+use rvm_matting::RvmMattingEngine;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use std::time::Instant;
 use thiserror::Error;
 use tracing::warn;
+
+static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+
+/// Process-wide singleton ONNX Runtime environment shared across DeepWarp, MediaPipe FaceMesh, and RVM.
+pub(crate) fn shared_ort_env() -> Result<&'static Environment, AiError> {
+    let res = ORT_ENV.get_or_init(|| {
+        ort::init()
+            .with_name("presence-studio")
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    res.as_ref().map_err(|e| AiError::InferenceFailed(e.clone()))
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Point2D {
@@ -43,11 +62,20 @@ pub struct FaceTrackingResult {
 #[derive(Debug, Clone, Default)]
 pub struct ProcessTelemetry {
     pub gaze_ms: f32,
+    pub seg_ms: f32,
+    pub ai_wall_ms: f32,
     pub render_ms: f32,
     pub active_gaze_ang: (f32, f32),
     pub gimbal_zoom: f32,
     pub neural_backend: String,
     pub last_eye_offset_norm: Option<[f32; 2]>,
+}
+
+/// Combined output of the parallel SOTA camera AI stage (Eye Contact + RVM Matting).
+pub struct CameraAiOutput {
+    pub eye_bgra: Vec<u8>,
+    pub rvm_mask: Option<(u32, u32, Vec<u8>)>,
+    pub telemetry: ProcessTelemetry,
 }
 
 #[derive(Debug, Error)]
@@ -58,18 +86,19 @@ pub enum AiError {
     InferenceFailed(String),
 }
 
-/// Real-time studio video processor:
-/// - Neural DeepWarp CNN (ONNX Runtime + CoreML) or Rigid-Iris Eye Contact
-/// - Studio Virtual PTZ Gimbal (Framing Presets + Deadzone + Horizon Leveling)
-/// - Optional AI Tracking HUD & Before/After Split
+/// Unified single-best-engine studio AI processor:
+/// - Eye Contact: MediaPipe FaceLandmarker V2 (478-pt + 10 Iris) -> DeepWarp CNN (CoreML/ANE)
+/// - Background Matting: Robust Video Matting (RVM MobileNetV3 recurrent hidden-state memory)
+/// - Face Tracking: 60 Hz Studio Virtual PTZ Gimbal (Framing Presets + Deadzone + Horizon Leveling)
 pub struct StudioProcessor {
     neural: Option<NeuralGazeEngine>,
+    face_mesh: Option<FaceMeshEngine>,
+    rvm: Option<RvmMattingEngine>,
     gimbal: StudioGimbal,
     filter_r: OneEuro2D,
     filter_l: OneEuro2D,
     effect_fade: f32,
     last_time: Option<Instant>,
-    work_buf: Vec<u8>,
     last_eye_offset_norm: Option<[f32; 2]>,
     pub neural_backend: String,
 }
@@ -82,25 +111,54 @@ impl Default for StudioProcessor {
 
 impl StudioProcessor {
     pub fn new() -> Self {
-        let (neural, neural_backend) = match NeuralGazeEngine::load_default() {
-            Ok(engine) => {
-                let label = engine.backend_label.clone();
-                (Some(engine), label)
-            }
+        let neural = match NeuralGazeEngine::load_default() {
+            Ok(engine) => Some(engine),
             Err(e) => {
-                warn!("DeepWarp neural models unavailable ({e}); using Rigid Iris engine");
-                (None, "Rigid Iris (No ONNX)".to_string())
+                warn!("DeepWarp gaze models unavailable ({e}); using fallback iris tracker");
+                None
             }
+        };
+
+        let face_mesh = match FaceMeshEngine::load_default() {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                warn!("MediaPipe 478-pt FaceMesh unavailable ({e}); using Vision eye landmarks");
+                None
+            }
+        };
+
+        let rvm = match RvmMattingEngine::load_default() {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                warn!("RVM recurrent matting unavailable ({e}); using Vision segmentation fallback");
+                None
+            }
+        };
+
+        let mut parts = Vec::new();
+        if face_mesh.is_some() && neural.is_some() {
+            parts.push("478-pt DeepWarp");
+        } else if neural.is_some() {
+            parts.push("DeepWarp CoreML");
+        }
+        if rvm.is_some() {
+            parts.push("RVM Matting");
+        }
+        let neural_backend = if parts.is_empty() {
+            "Apple Vision".to_string()
+        } else {
+            parts.join(" · ")
         };
 
         Self {
             neural,
+            face_mesh,
+            rvm,
             gimbal: StudioGimbal::new(),
             filter_r: OneEuro2D::new(1.5, 0.04),
             filter_l: OneEuro2D::new(1.5, 0.04),
             effect_fade: 0.0,
             last_time: None,
-            work_buf: Vec::new(),
             last_eye_offset_norm: None,
             neural_backend,
         }
@@ -110,14 +168,30 @@ impl StudioProcessor {
         self.neural.is_some()
     }
 
+    pub fn has_face_mesh(&self) -> bool {
+        self.face_mesh.is_some()
+    }
+
+    pub fn has_rvm_matting(&self) -> bool {
+        self.rvm.is_some()
+    }
+
+    /// Resets recurrent RVM matting memory & gaze filters when switching camera inputs.
+    pub fn reset_temporal_state(&mut self) {
+        if let Some(rvm) = &mut self.rvm {
+            rvm.reset();
+        }
+        self.filter_r.reset();
+        self.filter_l.reset();
+    }
+
     /// Returns the currently measured normalized eye offset `[dx/eye_w, dy/eye_w]`
-    /// so the user can click "Calibrate: Look at Camera" and lock their personal lens target!
+    /// so the user can click "Calibrate: Look at Lens" and lock their personal target.
     pub fn current_eye_offset_norm(&self) -> Option<[f32; 2]> {
         self.last_eye_offset_norm
     }
 
-    /// Updates the Studio Virtual PTZ Gimbal smoothly at display refresh rate (60 Hz)
-    /// so virtual camera motion stays liquid-smooth even on 30 FPS webcams.
+    /// Updates the Studio Virtual PTZ Gimbal smoothly at display refresh rate (60 Hz).
     pub fn update_gimbal(
         &mut self,
         face: &FaceTrackingResult,
@@ -127,453 +201,295 @@ impl StudioProcessor {
         self.gimbal.update(face, config, dt)
     }
 
-    /// Runs ONLY Eye Contact (DeepWarp CoreML / Rigid Iris) and optional Tracking HUD
-    /// directly on the source camera frame (leaving Gimbal, 4K Upscaling, Frame Gen,
-    /// and Color Grading to the Apple Silicon Metal GPU engine).
+    /// Runs SOTA Eye Contact (MediaPipe 478-pt Iris + DeepWarp CoreML) AND SOTA Background Matting
+    /// (Robust Video Matting recurrent neural network) IN PARALLEL on Apple Silicon!
+    pub fn process_camera_stage(
+        &mut self,
+        frame: &VideoFrame,
+        face: &FaceTrackingResult,
+        config: &StudioConfig,
+    ) -> CameraAiOutput {
+        let (out, ()) = self.process_camera_stage_with_post_eye(frame, face, config, |_| {});
+        out
+    }
+
+    /// Runs Eye Contact (`~5ms`) followed immediately by `post_eye(&eye_bgra)` (e.g., Apple VideoToolbox ML
+    /// 60 FPS frame interpolation) while RVM Recurrent Matting (`~12ms`) overlaps 100% in parallel!
+    pub fn process_camera_stage_with_post_eye<F, R>(
+        &mut self,
+        frame: &VideoFrame,
+        face: &FaceTrackingResult,
+        config: &StudioConfig,
+        post_eye: F,
+    ) -> (CameraAiOutput, R)
+    where
+        F: FnOnce(&[u8]) -> R,
+    {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w == 0 || h == 0 || frame.data.len() < w * h * 4 {
+            let extra = post_eye(&frame.data);
+            return (
+                CameraAiOutput {
+                    eye_bgra: frame.data.clone(),
+                    rvm_mask: None,
+                    telemetry: ProcessTelemetry {
+                        neural_backend: self.neural_backend.clone(),
+                        ..Default::default()
+                    },
+                },
+                extra,
+            );
+        }
+
+        let now = Instant::now();
+        let dt = self
+            .last_time
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(1.0 / 30.0)
+            .clamp(1.0 / 120.0, 0.15);
+        self.last_time = Some(now);
+
+        let target_fade = if face.face_detected && config.eye_contact_enabled {
+            1.0
+        } else {
+            0.0
+        };
+        let tau = if target_fade > self.effect_fade {
+            0.08
+        } else {
+            0.16
+        };
+        let fade_alpha = 1.0 - (-dt / tau).exp();
+        self.effect_fade += (target_fade - self.effect_fade) * fade_alpha;
+
+        let wall_timer = StageTimer::start();
+        let run_rvm = config.bg_mode != BackgroundMode::Off && self.rvm.is_some();
+
+        let neural = &mut self.neural;
+        let face_mesh = &mut self.face_mesh;
+        let filter_r = &mut self.filter_r;
+        let filter_l = &mut self.filter_l;
+        let effect_fade = self.effect_fade;
+        let last_offset = &mut self.last_eye_offset_norm;
+        let rvm = &mut self.rvm;
+
+        let (eye_res, extra_res, rvm_res) = std::thread::scope(|s| {
+            let rvm_handle = s.spawn(move || {
+                if !run_rvm {
+                    return (None, 0.0f32);
+                }
+                let t = StageTimer::start();
+                let mask = rvm.as_mut().and_then(|engine| engine.segment_frame(frame).ok());
+                (mask, t.elapsed_ms())
+            });
+
+            let eye_out = run_eye_contact_pipeline(
+                frame,
+                face,
+                config,
+                dt,
+                effect_fade,
+                face_mesh,
+                neural,
+                filter_r,
+                filter_l,
+                last_offset,
+            );
+
+            // Overlaps VideoToolbox ML frame interpolation directly with RVM matting!
+            let extra = post_eye(&eye_out.0);
+            let rvm_out = rvm_handle.join().unwrap_or((None, 0.0));
+            (eye_out, extra, rvm_out)
+        });
+
+        let (eye_bgra, gaze_ms, active_gaze_ang) = eye_res;
+        let (rvm_mask, seg_ms) = rvm_res;
+        let ai_wall_ms = wall_timer.elapsed_ms();
+
+        (
+            CameraAiOutput {
+                eye_bgra,
+                rvm_mask,
+                telemetry: ProcessTelemetry {
+                    gaze_ms,
+                    seg_ms,
+                    ai_wall_ms,
+                    render_ms: 0.0,
+                    active_gaze_ang,
+                    gimbal_zoom: 1.0,
+                    neural_backend: self.neural_backend.clone(),
+                    last_eye_offset_norm: self.last_eye_offset_norm,
+                },
+            },
+            extra_res,
+        )
+    }
+
+    /// Runs only the Eye Contact stage (convenience wrapper).
     pub fn process_eye_contact_stage(
         &mut self,
         frame: &VideoFrame,
         face: &FaceTrackingResult,
         config: &StudioConfig,
     ) -> (Vec<u8>, ProcessTelemetry) {
-        let w = frame.width as usize;
-        let h = frame.height as usize;
-        if w == 0 || h == 0 || frame.data.len() < w * h * 4 {
-            return (frame.data.clone(), ProcessTelemetry::default());
-        }
-
-        let now = Instant::now();
-        let dt = self
-            .last_time
-            .map(|t| now.duration_since(t).as_secs_f32())
-            .unwrap_or(1.0 / 30.0)
-            .clamp(1.0 / 120.0, 0.15);
-        self.last_time = Some(now);
-
-        let target_fade = if face.face_detected && config.eye_contact_enabled {
-            1.0
-        } else {
-            0.0
-        };
-        let tau = if target_fade > self.effect_fade {
-            0.08
-        } else {
-            0.16
-        };
-        let fade_alpha = 1.0 - (-dt / tau).exp();
-        self.effect_fade += (target_fade - self.effect_fade) * fade_alpha;
-
-        let (eye_r, eye_l) = if face.face_detected {
-            extract_ordered_eyes(&frame.data, w, h, face)
-        } else {
-            self.filter_r.reset();
-            self.filter_l.reset();
-            (None, None)
-        };
-
-        if let (Some(er), Some(el)) = (&eye_r, &eye_l) {
-            let ox = ((er.iris.x - er.center.x) / er.eye_w + (el.iris.x - el.center.x) / el.eye_w)
-                * 0.5;
-            let oy = ((er.iris.y - er.center.y) / er.eye_w + (el.iris.y - el.center.y) / el.eye_w)
-                * 0.5;
-            self.last_eye_offset_norm = Some([ox, oy]);
-        }
-
-        let gaze_timer = StageTimer::start();
-        let mut active_gaze_ang = (0.0f32, 0.0f32);
-        let mut out_buf = frame.data[..w * h * 4].to_vec();
-
-        if self.effect_fade > 0.02
-            && let (Some(er), Some(el)) = (&eye_r, &eye_l)
-        {
-            let width_ratio = er.eye_w.min(el.eye_w) / er.eye_w.max(el.eye_w).max(1.0);
-            let yaw_fade = smoothstep(width_ratio, 0.42, 0.65)
-                * (1.0 - smoothstep(face.yaw_deg.abs(), 24.0, 42.0));
-            let blink_r = smoothstep(er.ear, 0.13, 0.22);
-            let blink_l = smoothstep(el.ear, 0.13, 0.22);
-
-            let target_r = [
-                er.center.x + config.eye_horizontal_bias * er.eye_w,
-                er.center.y - config.eye_vertical_lift * er.eye_w,
-            ];
-            let target_l = [
-                el.center.x + config.eye_horizontal_bias * el.eye_w,
-                el.center.y - config.eye_vertical_lift * el.eye_w,
-            ];
-
-            let raw_dr = [
-                (target_r[0] - er.iris.x)
-                    * config.eye_contact_strength
-                    * blink_r
-                    * yaw_fade
-                    * self.effect_fade,
-                (target_r[1] - er.iris.y)
-                    * config.eye_contact_strength
-                    * blink_r
-                    * yaw_fade
-                    * self.effect_fade,
-            ];
-            let raw_dl = [
-                (target_l[0] - el.iris.x)
-                    * config.eye_contact_strength
-                    * blink_l
-                    * yaw_fade
-                    * self.effect_fade,
-                (target_l[1] - el.iris.y)
-                    * config.eye_contact_strength
-                    * blink_l
-                    * yaw_fade
-                    * self.effect_fade,
-            ];
-
-            let sm_r = self.filter_r.filter(raw_dr, dt);
-            let sm_l = self.filter_l.filter(raw_dl, dt);
-
-            let use_neural = config.eye_contact_engine == EyeContactEngine::NeuralDeepWarp
-                && self.neural.is_some();
-
-            if use_neural {
-                if let Some(neural) = &mut self.neural {
-                    let (vr, hr) = neural.displacement_to_angles(true, sm_r[0], sm_r[1], er.eye_len);
-                    let (vl, hl) =
-                        neural.displacement_to_angles(false, sm_l[0], sm_l[1], el.eye_len);
-
-                    let mut ang_v = (vr + vl) * 0.5;
-                    let mut ang_h = (hr + hl) * 0.5;
-                    ang_v = 14.0 * (ang_v / 14.0).tanh();
-                    ang_h = 18.0 * (ang_h / 18.0).tanh();
-                    active_gaze_ang = (ang_v, ang_h);
-
-                    if ang_v.abs() + ang_h.abs() >= 0.6 {
-                        let blend = self.effect_fade * yaw_fade * blink_r.min(blink_l);
-                        let _ = neural.correct_eye(&mut out_buf, w, h, er, ang_v, ang_h, blend);
-                        let _ = neural.correct_eye(&mut out_buf, w, h, el, ang_v, ang_h, blend);
-                    }
-                }
-            } else {
-                let mean_dx = (sm_r[0] / er.eye_w + sm_l[0] / el.eye_w) * 0.5;
-                let mean_dy = (sm_r[1] / er.eye_w + sm_l[1] / el.eye_w) * 0.5;
-                apply_rigid_iris(
-                    &mut out_buf,
-                    w,
-                    h,
-                    er,
-                    [mean_dx * er.eye_w, mean_dy * er.eye_w],
-                    1.0,
-                );
-                apply_rigid_iris(
-                    &mut out_buf,
-                    w,
-                    h,
-                    el,
-                    [mean_dx * el.eye_w, mean_dy * el.eye_w],
-                    1.0,
-                );
-                active_gaze_ang = (mean_dy * -45.0, mean_dx * 45.0);
-            }
-
-            if config.show_tracking_hud {
-                draw_eye_hud(&mut out_buf, w, h, er, target_r);
-                draw_eye_hud(&mut out_buf, w, h, el, target_l);
-                draw_face_brackets(&mut out_buf, w, h, face.face_bounds);
-            }
-        } else if config.show_tracking_hud && face.face_detected {
-            draw_face_brackets(&mut out_buf, w, h, face.face_bounds);
-            if let Some(er) = &eye_r {
-                draw_eye_hud(&mut out_buf, w, h, er, [er.center.x, er.center.y]);
-            }
-            if let Some(el) = &eye_l {
-                draw_eye_hud(&mut out_buf, w, h, el, [el.center.x, el.center.y]);
-            }
-        }
-
-        let gaze_ms = gaze_timer.elapsed_ms();
-        let telemetry = ProcessTelemetry {
-            gaze_ms,
-            render_ms: 0.0,
-            active_gaze_ang,
-            gimbal_zoom: 1.0,
-            neural_backend: self.neural_backend.clone(),
-            last_eye_offset_norm: self.last_eye_offset_norm,
-        };
-        (out_buf, telemetry)
-    }
-
-    /// Processes a BGRA8 frame and returns `(output_bgra, ProcessTelemetry)`.
-    /// Output strictly matches the broadcast camera feed (including `config.mirror_camera`).
-    pub fn process_frame(
-        &mut self,
-        frame: &VideoFrame,
-        face: &FaceTrackingResult,
-        config: &StudioConfig,
-    ) -> (Vec<u8>, ProcessTelemetry) {
-        let mirror = config.mirror_camera;
-        let w = frame.width as usize;
-        let h = frame.height as usize;
-        if w == 0 || h == 0 || frame.data.len() < w * h * 4 {
-            return (frame.data.clone(), ProcessTelemetry::default());
-        }
-
-        let now = Instant::now();
-        let dt = self
-            .last_time
-            .map(|t| now.duration_since(t).as_secs_f32())
-            .unwrap_or(1.0 / 30.0)
-            .clamp(1.0 / 120.0, 0.15);
-        self.last_time = Some(now);
-
-        let target_fade = if face.face_detected && config.eye_contact_enabled {
-            1.0
-        } else {
-            0.0
-        };
-        let tau = if target_fade > self.effect_fade {
-            0.08
-        } else {
-            0.16
-        };
-        let fade_alpha = 1.0 - (-dt / tau).exp();
-        self.effect_fade += (target_fade - self.effect_fade) * fade_alpha;
-
-        // Analyze both eyes and assign canonical Subject-Right (image-left) & Subject-Left (image-right)
-        let (eye_r, eye_l) = if face.face_detected {
-            extract_ordered_eyes(&frame.data, w, h, face)
-        } else {
-            self.filter_r.reset();
-            self.filter_l.reset();
-            (None, None)
-        };
-
-        // Measure current normalized gaze offset for 1-click calibration
-        if let (Some(er), Some(el)) = (&eye_r, &eye_l) {
-            let ox = ((er.iris.x - er.center.x) / er.eye_w + (el.iris.x - el.center.x) / el.eye_w)
-                * 0.5;
-            let oy = ((er.iris.y - er.center.y) / er.eye_w + (el.iris.y - el.center.y) / el.eye_w)
-                * 0.5;
-            self.last_eye_offset_norm = Some([ox, oy]);
-        }
-
-        // Step 1: Eye Contact synthesis (DeepWarp CNN on CoreML OR Rigid Iris)
-        let gaze_timer = StageTimer::start();
-        let mut active_gaze_ang = (0.0f32, 0.0f32);
-
-        let src_after_eyes: &[u8] = if self.effect_fade > 0.02
-            && let (Some(er), Some(el)) = (&eye_r, &eye_l)
-        {
-            self.work_buf.clear();
-            self.work_buf.extend_from_slice(&frame.data[..w * h * 4]);
-
-            // Pose fade: graceful release when turning head sharply sideways
-            let width_ratio = er.eye_w.min(el.eye_w) / er.eye_w.max(el.eye_w).max(1.0);
-            let yaw_fade = smoothstep(width_ratio, 0.42, 0.65)
-                * (1.0 - smoothstep(face.yaw_deg.abs(), 24.0, 42.0));
-            let blink_r = smoothstep(er.ear, 0.13, 0.22);
-            let blink_l = smoothstep(el.ear, 0.13, 0.22);
-
-            // Compute desired camera-looking target per eye (vertical lift aims gaze up into top-bezel webcam)
-            let target_r = [
-                er.center.x + config.eye_horizontal_bias * er.eye_w,
-                er.center.y - config.eye_vertical_lift * er.eye_w,
-            ];
-            let target_l = [
-                el.center.x + config.eye_horizontal_bias * el.eye_w,
-                el.center.y - config.eye_vertical_lift * el.eye_w,
-            ];
-
-            let raw_dr = [
-                (target_r[0] - er.iris.x)
-                    * config.eye_contact_strength
-                    * blink_r
-                    * yaw_fade
-                    * self.effect_fade,
-                (target_r[1] - er.iris.y)
-                    * config.eye_contact_strength
-                    * blink_r
-                    * yaw_fade
-                    * self.effect_fade,
-            ];
-            let raw_dl = [
-                (target_l[0] - el.iris.x)
-                    * config.eye_contact_strength
-                    * blink_l
-                    * yaw_fade
-                    * self.effect_fade,
-                (target_l[1] - el.iris.y)
-                    * config.eye_contact_strength
-                    * blink_l
-                    * yaw_fade
-                    * self.effect_fade,
-            ];
-
-            let sm_r = self.filter_r.filter(raw_dr, dt);
-            let sm_l = self.filter_l.filter(raw_dl, dt);
-
-            let use_neural = config.eye_contact_engine == EyeContactEngine::NeuralDeepWarp
-                && self.neural.is_some();
-
-            if use_neural {
-                if let Some(neural) = &mut self.neural {
-                    let (vr, hr) = neural.displacement_to_angles(true, sm_r[0], sm_r[1], er.eye_len);
-                    let (vl, hl) =
-                        neural.displacement_to_angles(false, sm_l[0], sm_l[1], el.eye_len);
-
-                    // Shared synchronized angle across both eyes (prevents cross-eyed drift!)
-                    let mut ang_v = (vr + vl) * 0.5;
-                    let mut ang_h = (hr + hl) * 0.5;
-
-                    // Soft-saturate at artifact onset (V=14°, H=18°) for crisp, uncanny-free gaze
-                    ang_v = 14.0 * (ang_v / 14.0).tanh();
-                    ang_h = 18.0 * (ang_h / 18.0).tanh();
-                    active_gaze_ang = (ang_v, ang_h);
-
-                    if ang_v.abs() + ang_h.abs() >= 0.6 {
-                        let blend = self.effect_fade * yaw_fade * blink_r.min(blink_l);
-                        let _ = neural.correct_eye(
-                            &mut self.work_buf,
-                            w,
-                            h,
-                            er,
-                            ang_v,
-                            ang_h,
-                            blend,
-                        );
-                        let _ = neural.correct_eye(
-                            &mut self.work_buf,
-                            w,
-                            h,
-                            el,
-                            ang_v,
-                            ang_h,
-                            blend,
-                        );
-                    }
-                }
-            } else {
-                // Synchronized mean delta scaled per eye width for Rigid Iris engine
-                let mean_dx = (sm_r[0] / er.eye_w + sm_l[0] / el.eye_w) * 0.5;
-                let mean_dy = (sm_r[1] / er.eye_w + sm_l[1] / el.eye_w) * 0.5;
-                apply_rigid_iris(
-                    &mut self.work_buf,
-                    w,
-                    h,
-                    er,
-                    [mean_dx * er.eye_w, mean_dy * er.eye_w],
-                    1.0,
-                );
-                apply_rigid_iris(
-                    &mut self.work_buf,
-                    w,
-                    h,
-                    el,
-                    [mean_dx * el.eye_w, mean_dy * el.eye_w],
-                    1.0,
-                );
-                active_gaze_ang = (mean_dy * -45.0, mean_dx * 45.0);
-            }
-
-            if config.show_tracking_hud {
-                draw_eye_hud(&mut self.work_buf, w, h, er, target_r);
-                draw_eye_hud(&mut self.work_buf, w, h, el, target_l);
-                draw_face_brackets(&mut self.work_buf, w, h, face.face_bounds);
-            }
-
-            &self.work_buf
-        } else if config.show_tracking_hud && face.face_detected {
-            self.work_buf.clear();
-            self.work_buf.extend_from_slice(&frame.data[..w * h * 4]);
-            draw_face_brackets(&mut self.work_buf, w, h, face.face_bounds);
-            if let Some(er) = &eye_r {
-                draw_eye_hud(&mut self.work_buf, w, h, er, [er.center.x, er.center.y]);
-            }
-            if let Some(el) = &eye_l {
-                draw_eye_hud(&mut self.work_buf, w, h, el, [el.center.x, el.center.y]);
-            }
-            &self.work_buf
-        } else {
-            &frame.data
-        };
-        let gaze_ms = gaze_timer.elapsed_ms();
-
-        // Step 2: Studio Virtual PTZ Gimbal (Zoom + Pan + Horizon Leveling + Before/After Split)
-        let render_timer = StageTimer::start();
-        let gimbal = self.gimbal.update(face, config, dt);
-        let cos_r = gimbal.roll_rad.cos();
-        let sin_r = gimbal.roll_rad.sin();
-        let needs_warp = gimbal.zoom > 1.005 || gimbal.roll_rad.abs() > 0.002;
-
-        let mut out = vec![0u8; w * h * 4];
-        let wf = (w - 1) as f32;
-        let hf = (h - 1) as f32;
-        let aspect = w as f32 / h as f32;
-        let inv_zoom = 1.0 / gimbal.zoom;
-        let split_x = w / 2;
-
-        for y in 0..h {
-            let v = y as f32 / hf;
-            let row_off = y * w * 4;
-            let dy_n = (v - 0.5) * inv_zoom;
-
-            for x in 0..w {
-                let dst_idx = row_off + x * 4;
-
-                if config.show_before_after && x.abs_diff(split_x) <= 1 {
-                    // Crisp Discord-indigo divider line (BGRA)
-                    out[dst_idx] = 0xf2;
-                    out[dst_idx + 1] = 0x65;
-                    out[dst_idx + 2] = 0x58;
-                    out[dst_idx + 3] = 0xff;
-                    continue;
-                }
-
-                let use_raw = config.show_before_after && x < split_x;
-                let u = if mirror {
-                    1.0 - (x as f32 / wf)
-                } else {
-                    x as f32 / wf
-                };
-
-                if use_raw {
-                    let src_x = if mirror { w - 1 - x } else { x };
-                    let src_idx = (y * w + src_x) * 4;
-                    out[dst_idx..dst_idx + 4].copy_from_slice(&frame.data[src_idx..src_idx + 4]);
-                } else if needs_warp {
-                    let dx_n = (u - 0.5) * inv_zoom;
-                    // Aspect-correct rotation around gimbal center
-                    let rx = (dx_n * aspect * cos_r - dy_n * sin_r) / aspect;
-                    let ry = dx_n * aspect * sin_r + dy_n * cos_r;
-                    let sx = ((gimbal.cx + rx) * wf).clamp(0.0, wf);
-                    let sy = ((gimbal.cy + ry) * hf).clamp(0.0, hf);
-                    sample_bilinear_bgra(
-                        src_after_eyes,
-                        w,
-                        h,
-                        sx,
-                        sy,
-                        &mut out[dst_idx..dst_idx + 4],
-                    );
-                } else {
-                    let src_x = if mirror { w - 1 - x } else { x };
-                    let src_idx = (y * w + src_x) * 4;
-                    out[dst_idx..dst_idx + 4]
-                        .copy_from_slice(&src_after_eyes[src_idx..src_idx + 4]);
-                }
-            }
-        }
-        let render_ms = render_timer.elapsed_ms();
-
-        let telemetry = ProcessTelemetry {
-            gaze_ms,
-            render_ms,
-            active_gaze_ang,
-            gimbal_zoom: gimbal.zoom,
-            neural_backend: self.neural_backend.clone(),
-            last_eye_offset_norm: self.last_eye_offset_norm,
-        };
-        (out, telemetry)
+        let mut cfg = config.clone();
+        cfg.bg_mode = BackgroundMode::Off;
+        let out = self.process_camera_stage(frame, face, &cfg);
+        (out.eye_bgra, out.telemetry)
     }
 }
 
-/// Deterministically assign Subject's Right Eye (image-left) and Subject's Left Eye (image-right).
+#[allow(clippy::too_many_arguments)]
+fn run_eye_contact_pipeline(
+    frame: &VideoFrame,
+    face: &FaceTrackingResult,
+    config: &StudioConfig,
+    dt: f32,
+    effect_fade: f32,
+    face_mesh: &mut Option<FaceMeshEngine>,
+    neural: &mut Option<NeuralGazeEngine>,
+    filter_r: &mut OneEuro2D,
+    filter_l: &mut OneEuro2D,
+    last_eye_offset_norm: &mut Option<[f32; 2]>,
+) -> (Vec<u8>, f32, (f32, f32)) {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let gaze_timer = StageTimer::start();
+    let mut active_gaze_ang = (0.0f32, 0.0f32);
+    let mut out_buf = frame.data[..w * h * 4].to_vec();
+
+    // Only run MediaPipe 478-pt Iris + DeepWarp when eye contact or HUD is active
+    let need_eyes = face.face_detected && (effect_fade > 0.02 || config.show_tracking_hud);
+    let (eye_r, eye_l) = if need_eyes {
+        // Primary SOTA engine: MediaPipe FaceLandmarker V2 (478 pts + 10 dedicated Iris pts)
+        let from_mesh = face_mesh
+            .as_mut()
+            .and_then(|fm| fm.detect(frame, face.face_bounds, face.roll_deg).ok().flatten());
+        if let Some(m) = from_mesh {
+            (Some(m.eye_r), Some(m.eye_l))
+        } else {
+            // Fallback to Vision contours only if FaceLandmarker model is missing or low confidence
+            extract_ordered_eyes(&frame.data, w, h, face)
+        }
+    } else {
+        if !face.face_detected {
+            filter_r.reset();
+            filter_l.reset();
+        }
+        (None, None)
+    };
+
+    if let (Some(er), Some(el)) = (&eye_r, &eye_l) {
+        let ox = ((er.iris.x - er.center.x) / er.eye_w + (el.iris.x - el.center.x) / el.eye_w) * 0.5;
+        let oy = ((er.iris.y - er.center.y) / er.eye_w + (el.iris.y - el.center.y) / el.eye_w) * 0.5;
+        *last_eye_offset_norm = Some([ox, oy]);
+    }
+
+    if effect_fade > 0.02
+        && let (Some(er), Some(el)) = (&eye_r, &eye_l)
+    {
+        let width_ratio = er.eye_w.min(el.eye_w) / er.eye_w.max(el.eye_w).max(1.0);
+        let yaw_fade = smoothstep(width_ratio, 0.42, 0.65)
+            * (1.0 - smoothstep(face.yaw_deg.abs(), 24.0, 42.0));
+        let blink_r = smoothstep(er.ear, 0.13, 0.22);
+        let blink_l = smoothstep(el.ear, 0.13, 0.22);
+
+        let target_r = [
+            er.center.x + config.eye_horizontal_bias * er.eye_w,
+            er.center.y - config.eye_vertical_lift * er.eye_w,
+        ];
+        let target_l = [
+            el.center.x + config.eye_horizontal_bias * el.eye_w,
+            el.center.y - config.eye_vertical_lift * el.eye_w,
+        ];
+
+        let raw_dr = [
+            (target_r[0] - er.iris.x)
+                * config.eye_contact_strength
+                * blink_r
+                * yaw_fade
+                * effect_fade,
+            (target_r[1] - er.iris.y)
+                * config.eye_contact_strength
+                * blink_r
+                * yaw_fade
+                * effect_fade,
+        ];
+        let raw_dl = [
+            (target_l[0] - el.iris.x)
+                * config.eye_contact_strength
+                * blink_l
+                * yaw_fade
+                * effect_fade,
+            (target_l[1] - el.iris.y)
+                * config.eye_contact_strength
+                * blink_l
+                * yaw_fade
+                * effect_fade,
+        ];
+
+        let sm_r = filter_r.filter(raw_dr, dt);
+        let sm_l = filter_l.filter(raw_dl, dt);
+
+        if let Some(neural_eng) = neural.as_mut() {
+            let (vr, hr) = neural_eng.displacement_to_angles(true, sm_r[0], sm_r[1], er.eye_len);
+            let (vl, hl) = neural_eng.displacement_to_angles(false, sm_l[0], sm_l[1], el.eye_len);
+
+            // Synchronized angle across both eyes prevents cross-eyed drift
+            let mut ang_v = (vr + vl) * 0.5;
+            let mut ang_h = (hr + hl) * 0.5;
+            ang_v = 14.0 * (ang_v / 14.0).tanh();
+            ang_h = 18.0 * (ang_h / 18.0).tanh();
+            active_gaze_ang = (ang_v, ang_h);
+
+            if ang_v.abs() + ang_h.abs() >= 0.55 {
+                let blend = effect_fade * yaw_fade * blink_r.min(blink_l);
+                let _ = neural_eng.correct_eye(&mut out_buf, w, h, er, ang_v, ang_h, blend);
+                let _ = neural_eng.correct_eye(&mut out_buf, w, h, el, ang_v, ang_h, blend);
+            }
+        } else {
+            // Emergency internal fallback only if ONNX weights were deleted from bundle
+            let mean_dx = (sm_r[0] / er.eye_w + sm_l[0] / el.eye_w) * 0.5;
+            let mean_dy = (sm_r[1] / er.eye_w + sm_l[1] / el.eye_w) * 0.5;
+            apply_rigid_iris(
+                &mut out_buf,
+                w,
+                h,
+                er,
+                [mean_dx * er.eye_w, mean_dy * er.eye_w],
+                1.0,
+            );
+            apply_rigid_iris(
+                &mut out_buf,
+                w,
+                h,
+                el,
+                [mean_dx * el.eye_w, mean_dy * el.eye_w],
+                1.0,
+            );
+            active_gaze_ang = (mean_dy * -45.0, mean_dx * 45.0);
+        }
+
+        if config.show_tracking_hud {
+            draw_eye_hud(&mut out_buf, w, h, er, target_r);
+            draw_eye_hud(&mut out_buf, w, h, el, target_l);
+            draw_face_brackets(&mut out_buf, w, h, face.face_bounds);
+        }
+    } else if config.show_tracking_hud && face.face_detected {
+        draw_face_brackets(&mut out_buf, w, h, face.face_bounds);
+        if let Some(er) = &eye_r {
+            draw_eye_hud(&mut out_buf, w, h, er, [er.center.x, er.center.y]);
+        }
+        if let Some(el) = &eye_l {
+            draw_eye_hud(&mut out_buf, w, h, el, [el.center.x, el.center.y]);
+        }
+    }
+
+    (out_buf, gaze_timer.elapsed_ms(), active_gaze_ang)
+}
+
+/// Fallback eye extractor using Apple Vision contours if FaceLandmarker V2 is unavailable.
 fn extract_ordered_eyes(
     bgra: &[u8],
     w: usize,
@@ -612,13 +528,10 @@ fn extract_ordered_eyes(
 }
 
 fn draw_eye_hud(buf: &mut [u8], w: usize, h: usize, eye: &EyeGeometry, target: [f32; 2]) {
-    // Draw contour vertices (green)
     for p in &eye.contour {
         draw_dot(buf, w, h, p.x, p.y, 1, [0x5c, 0xa5, 0x3b, 0xff]);
     }
-    // Detected iris (bright cyan)
     draw_dot(buf, w, h, eye.iris.x, eye.iris.y, 3, [0xff, 0xe0, 0x00, 0xff]);
-    // Target camera gaze (magenta)
     draw_dot(buf, w, h, target[0], target[1], 2, [0xf2, 0x65, 0xff, 0xff]);
 }
 
@@ -628,7 +541,7 @@ fn draw_face_brackets(buf: &mut [u8], w: usize, h: usize, b: BoundingBox) {
     let x1 = ((b.x + b.width) * w as f32).clamp(0.0, (w - 1) as f32) as usize;
     let y1 = ((b.y + b.height) * h as f32).clamp(0.0, (h - 1) as f32) as usize;
     let len = ((x1.saturating_sub(x0)) / 6).clamp(12, 32);
-    let color = [0xf2, 0x65, 0x58, 0xff]; // Discord Indigo (BGRA)
+    let color = [0xf2, 0x65, 0x58, 0xff];
 
     for i in 0..len {
         put_px(buf, w, h, x0 + i, y0, color);
@@ -691,5 +604,49 @@ pub fn sample_bilinear_bgra(src: &[u8], w: usize, h: usize, sx: f32, sy: f32, ou
             + src[i01 + c] as f32 * w01
             + src[i11 + c] as f32 * w11;
         out[c] = val.round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sota_parallel_eye_contact_and_rvm_pipeline_test() {
+        let mut proc = StudioProcessor::new();
+        assert!(proc.has_neural_model(), "DeepWarp CoreML should load");
+        assert!(proc.has_face_mesh(), "MediaPipe 478-pt FaceMesh should load");
+        assert!(proc.has_rvm_matting(), "RVM recurrent matting should load");
+        println!("Unified SOTA AI Stack: {}", proc.neural_backend);
+
+        let frame = VideoFrame {
+            width: 1920,
+            height: 1080,
+            data: vec![135u8; 1920 * 1080 * 4],
+            captured_at: Instant::now(),
+        };
+        let face = FaceTrackingResult {
+            face_detected: true,
+            face_bounds: BoundingBox {
+                x: 0.35,
+                y: 0.22,
+                width: 0.30,
+                height: 0.45,
+            },
+            ..Default::default()
+        };
+        let cfg = StudioConfig::default();
+
+        // Warmup + steady-state parallel run (FaceMesh + DeepWarp || RVM Recurrent Matting)
+        let _ = proc.process_camera_stage(&frame, &face, &cfg);
+        let out = proc.process_camera_stage(&frame, &face, &cfg);
+        println!(
+            "Parallel AI Stage: wall={:.2}ms (gaze={:.2}ms, rvm_seg={:.2}ms)",
+            out.telemetry.ai_wall_ms, out.telemetry.gaze_ms, out.telemetry.seg_ms
+        );
+        let (mw, mh, mask) = out.rvm_mask.expect("RVM matte should be produced");
+        assert_eq!((mw, mh), (512, 288));
+        assert_eq!(mask.len(), 512 * 288);
+        assert_eq!(out.eye_bgra.len(), 1920 * 1080 * 4);
     }
 }

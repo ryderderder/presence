@@ -82,7 +82,6 @@ struct ResponseCurves {
 
 /// Real-time DeepWarp CNN gaze redirection engine running via ONNX Runtime + Apple CoreML.
 pub struct NeuralGazeEngine {
-    _env: Environment,
     session_l: Session,
     session_r: Session,
     curves: Option<ResponseCurves>,
@@ -103,13 +102,10 @@ impl NeuralGazeEngine {
             return Err(AiError::ModelMissing(format!("{}", dir.display())));
         }
 
-        let env = ort::init()
-            .with_name("presence")
-            .build()
-            .map_err(|e| AiError::InferenceFailed(e.to_string()))?;
+        let env = crate::shared_ort_env()?;
 
-        let (session_l, used_coreml_l) = build_session(&env, &path_l)?;
-        let (session_r, used_coreml_r) = build_session(&env, &path_r)?;
+        let (session_l, used_coreml_l) = build_session(env, &path_l)?;
+        let (session_r, used_coreml_r) = build_session(env, &path_r)?;
 
         let backend_label = if used_coreml_l && used_coreml_r {
             "CoreML / ANE".to_string()
@@ -129,7 +125,6 @@ impl NeuralGazeEngine {
             });
 
         Ok(Self {
-            _env: env,
             session_l,
             session_r,
             curves,

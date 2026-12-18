@@ -11,10 +11,11 @@ struct StudioParams {
     uint preview_h;
 
     // Frame generation & temporal denoise
-    float interp_alpha;       // 0.0..1.0 (0.5 = synthesized 60fps mid-frame, 1.0 = current frame)
+    float interp_alpha;       // 0.0..1.0 (<0.55 = VT ML mid-frame, >=0.55 = current frame)
     float motion_sensitivity; // 0.5..2.0 occlusion rejection threshold
     float denoise_strength;   // 0.0..1.0 temporal + bilateral CMOS sensor denoise
-    uint  frame_gen_active;   // 1 if optical flow & interpolation enabled
+    uint  frame_gen_active;   // 1 if frame generation enabled
+    uint  has_vt_mid;         // 1 if Apple VideoToolbox ML midpoint frame is bound in mid_tex
 
     // 4K Upscaling & Cinema ISP
     float upscale_sharpness;  // 0.0..1.0 CAS acutance
@@ -258,17 +259,18 @@ kernel void smooth_optical_flow(
 }
 
 // ============================================================================
-// KERNEL 3: Bidirectional Motion-Compensated Frame Gen + Temporal/YCbCr Sensor Denoise
-//           + Motion-Aligned Neural Person Matte Refinement (Guided Hair-Edge Filter!)
+// KERNEL 3: Apple VideoToolbox ML 60FPS Frame Selection (with Optical-Flow Fallback)
+//           + Temporal/YCbCr Sensor Denoise + RGB-Guided Hair-Edge Matte Refinement
 // Stores clean denoised RGB in clean_tex.rgb AND refined foreground alpha matte in clean_tex.a!
 // ============================================================================
 kernel void synthesize_and_denoise(
     texture2d<float, access::sample> prev_tex  [[texture(0)]],
     texture2d<float, access::sample> curr_tex  [[texture(1)]],
-    texture2d<float, access::sample> flow_tex  [[texture(2)]],
-    texture2d<float, access::sample> mask_prev [[texture(3)]],
-    texture2d<float, access::sample> mask_curr [[texture(4)]],
-    texture2d<float, access::write>  clean_tex [[texture(5)]],
+    texture2d<float, access::sample> mid_tex   [[texture(2)]],
+    texture2d<float, access::sample> flow_tex  [[texture(3)]],
+    texture2d<float, access::sample> mask_prev [[texture(4)]],
+    texture2d<float, access::sample> mask_curr [[texture(5)]],
+    texture2d<float, access::write>  clean_tex [[texture(6)]],
     constant StudioParams& p                   [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -278,7 +280,10 @@ kernel void synthesize_and_denoise(
     float2 inv_src = 1.0 / float2(p.src_w, p.src_h);
     float2 uv = (float2(gid) + 0.5) * inv_src;
 
-    float2 flow_px = (p.frame_gen_active != 0 || p.denoise_strength > 0.01 || p.bg_mode != 0)
+    bool use_vt_mid = (p.frame_gen_active != 0u && p.has_vt_mid != 0u && p.interp_alpha < 0.55);
+    bool use_flow_interp = (p.frame_gen_active != 0u && p.has_vt_mid == 0u && p.interp_alpha < 0.995);
+
+    float2 flow_px = (use_flow_interp || p.denoise_strength > 0.01 || p.bg_mode != 0u)
         ? flow_tex.sample(s, uv).rg * 2.0
         : float2(0.0);
     float2 flow_uv = flow_px * inv_src;
@@ -286,7 +291,16 @@ kernel void synthesize_and_denoise(
     float3 result;
     float alpha_raw = 1.0;
 
-    if (p.frame_gen_active != 0 && p.interp_alpha < 0.995) {
+    if (use_vt_mid) {
+        // Genuine Apple Silicon VideoToolbox ML interpolated frame (t = 0.5) — zero ghosting!
+        result = mid_tex.sample(s, uv).rgb;
+        if (p.bg_mode != 0u && p.bg_has_mask != 0u) {
+            float m_prev = mask_prev.sample(s, uv - 0.5 * flow_uv).r;
+            float m_curr = mask_curr.sample(s, uv + 0.5 * flow_uv).r;
+            alpha_raw = 0.5 * (m_prev + m_curr);
+        }
+    } else if (use_flow_interp) {
+        // Automatic fallback: bidirectional motion-compensated optical flow synthesis
         float alpha = clamp(p.interp_alpha, 0.0, 1.0);
         float2 uv_prev = uv - alpha * flow_uv;
         float2 uv_curr = uv + (1.0 - alpha) * flow_uv;
@@ -302,7 +316,7 @@ kernel void synthesize_and_denoise(
         float3 snapped = (alpha < 0.5) ? prev_tex.sample(s, uv).rgb : curr_tex.sample(s, uv).rgb;
         result = mix(blended, snapped, occ * 0.85);
 
-        if (p.bg_mode != 0 && p.bg_has_mask != 0) {
+        if (p.bg_mode != 0u && p.bg_has_mask != 0u) {
             float m_prev = mask_prev.sample(s, uv_prev).r;
             float m_curr = mask_curr.sample(s, uv_curr).r;
             float m_blend = mix(m_prev, m_curr, alpha);
@@ -317,7 +331,7 @@ kernel void synthesize_and_denoise(
             float t_weight = p.denoise_strength * 0.34 * (1.0 - smoothstep(0.025, 0.095, diff));
             result = mix(result, prev_aligned, t_weight);
         }
-        if (p.bg_mode != 0 && p.bg_has_mask != 0) {
+        if (p.bg_mode != 0u && p.bg_has_mask != 0u) {
             // Motion-compensated temporal matte stabilization kills hair/shoulder shimmer!
             float m_curr = mask_curr.sample(s, uv).r;
             float m_prev = mask_prev.sample(s, uv - flow_uv).r;
@@ -347,11 +361,13 @@ kernel void synthesize_and_denoise(
             for (int dx = -1; dx <= 1; dx++) {
                 if (dx == 0 && dy == 0) continue;
                 float2 n_uv = uv + float2(dx, dy) * inv_src;
-                float3 nb = (p.frame_gen_active != 0 && p.interp_alpha < 0.995)
-                    ? mix(prev_tex.sample(s, n_uv - p.interp_alpha * flow_uv).rgb,
-                          curr_tex.sample(s, n_uv + (1.0 - p.interp_alpha) * flow_uv).rgb,
-                          p.interp_alpha)
-                    : curr_tex.sample(s, n_uv).rgb;
+                float3 nb = use_vt_mid
+                    ? mid_tex.sample(s, n_uv).rgb
+                    : (use_flow_interp
+                        ? mix(prev_tex.sample(s, n_uv - p.interp_alpha * flow_uv).rgb,
+                              curr_tex.sample(s, n_uv + (1.0 - p.interp_alpha) * flow_uv).rgb,
+                              p.interp_alpha)
+                        : curr_tex.sample(s, n_uv).rgb);
 
                 float nb_y = luma(nb);
                 float2 nb_c = float2(nb.b - nb_y, nb.r - nb_y);
@@ -377,20 +393,23 @@ kernel void synthesize_and_denoise(
         result = clamp(float3(r_out, g_out, b_out), 0.0, 1.0);
     }
 
-    // Joint RGB-Guided Hair-Edge Matte Refinement (snaps neural mask to crisp hair/collar edges!)
+    // Joint RGB-Guided Hair-Edge Matte Refinement (snaps RVM neural matte to crisp hair/collar edges!)
     float alpha_final = alpha_raw;
-    if (p.bg_mode != 0 && p.bg_has_mask != 0 && p.bg_edge_refine > 0.02) {
+    if (p.bg_mode != 0u && p.bg_has_mask != 0u && p.bg_edge_refine > 0.02) {
         if (alpha_raw > 0.015 && alpha_raw < 0.985) {
             float3 c_guide = result;
             float sum_a = 0.0;
             float sum_w = 0.0;
-            // 5x5 RGB-guided bilateral matte refinement
             float inv_2sc2 = 1.0 / (2.0 * 0.085 * 0.085);
             for (int dy = -2; dy <= 2; dy++) {
                 for (int dx = -2; dx <= 2; dx++) {
                     float2 nuv = uv + float2(dx, dy) * inv_src * 1.5;
-                    float3 n_col = curr_tex.sample(s, nuv).rgb;
-                    float n_a = mask_curr.sample(s, nuv).r;
+                    float3 n_col = use_vt_mid
+                        ? mid_tex.sample(s, nuv).rgb
+                        : curr_tex.sample(s, nuv).rgb;
+                    float n_a = use_vt_mid
+                        ? 0.5 * (mask_prev.sample(s, nuv).r + mask_curr.sample(s, nuv).r)
+                        : mask_curr.sample(s, nuv).r;
                     float dc2 = dot(n_col - c_guide, n_col - c_guide);
                     float sp = exp(-0.18 * float(dx * dx + dy * dy));
                     float w_g = sp * exp(-dc2 * inv_2sc2);
@@ -401,12 +420,64 @@ kernel void synthesize_and_denoise(
             float guided_a = sum_a / max(sum_w, 1e-5);
             alpha_final = mix(alpha_raw, guided_a, clamp(p.bg_edge_refine, 0.0, 1.0));
         }
-        // Clean wispy background noise while preserving silky hair edges
-        float choke = mix(0.02, 0.10, p.bg_edge_refine);
+        float choke = mix(0.02, 0.09, p.bg_edge_refine);
         alpha_final = smoothstep(choke, 1.0 - choke * 0.65, alpha_final);
     }
 
     clean_tex.write(float4(result, alpha_final), gid);
+}
+
+// ============================================================================
+// KERNEL 3C: Studio Gimbal PTZ + Mirror + Edge Despill Preparation for MetalFX 4K Scaler
+// Runs at source resolution (1080p) before Apple MTLFXSpatialScaler upscales RGB -> 4K!
+// ============================================================================
+kernel void prepare_gimbal_frame(
+    texture2d<float, access::sample> clean_tex  [[texture(0)]],
+    texture2d<float, access::write>  gimbal_tex [[texture(1)]],
+    constant StudioParams& p                    [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= p.src_w || gid.y >= p.src_h) return;
+
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float2 uv = (float2(gid) + 0.5) / float2(p.src_w, p.src_h);
+    if (p.mirror_camera != 0u) {
+        uv.x = 1.0 - uv.x;
+    }
+
+    float aspect = float(p.src_w) / max(float(p.src_h), 1.0);
+    float inv_zoom = 1.0 / max(p.gimbal_zoom, 1.0);
+    float dx_n = (uv.x - 0.5) * inv_zoom;
+    float dy_n = (uv.y - 0.5) * inv_zoom;
+    float rx = (dx_n * aspect * p.gimbal_roll_cos - dy_n * p.gimbal_roll_sin) / aspect;
+    float ry =  dx_n * aspect * p.gimbal_roll_sin + dy_n * p.gimbal_roll_cos;
+    float2 src_uv = clamp(float2(p.gimbal_cx + rx, p.gimbal_cy + ry), float2(0.0), float2(1.0));
+
+    float4 c4 = clean_tex.sample(s, src_uv);
+    float3 rgb = c4.rgb;
+    float alpha = clamp(c4.a, 0.0, 1.0);
+
+    // Foreground edge color decontamination (Despill) before 4K MetalFX upscaling
+    if (p.bg_mode >= 2u && p.bg_has_mask != 0u && p.bg_edge_refine > 0.05 &&
+        alpha > 0.02 && alpha < 0.94) {
+        float2 inv_s = 1.0 / float2(p.src_w, p.src_h);
+        float a_r = clean_tex.sample(s, src_uv + float2( inv_s.x, 0.0)).a;
+        float a_l = clean_tex.sample(s, src_uv + float2(-inv_s.x, 0.0)).a;
+        float a_d = clean_tex.sample(s, src_uv + float2(0.0,  inv_s.y)).a;
+        float a_u = clean_tex.sample(s, src_uv + float2(0.0, -inv_s.y)).a;
+        float2 grad = float2(a_r - a_l, a_d - a_u);
+        float g_len = length(grad);
+        if (g_len > 0.02) {
+            float2 inward = grad / g_len;
+            float4 inner = clean_tex.sample(s, src_uv + inward * inv_s * 3.0);
+            if (inner.a > alpha + 0.08) {
+                float despill = (1.0 - alpha) * p.bg_edge_refine * 0.78;
+                rgb = mix(rgb, inner.rgb, clamp(despill, 0.0, 0.82));
+            }
+        }
+    }
+
+    gimbal_tex.write(float4(rgb, alpha), gid);
 }
 
 // ============================================================================
@@ -719,13 +790,14 @@ inline float3 render_removal_backdrop(float2 uv, uint style) {
 }
 
 kernel void cinema_cas_and_grade(
-    texture2d<float, access::read>   up_tex    [[texture(0)]],
-    texture2d<float, access::sample> raw_tex   [[texture(1)]],
-    texture3d<float, access::sample> lut_tex   [[texture(2)]],
-    texture2d<float, access::sample> bokeh_tex [[texture(3)]],
-    texture2d<float, access::sample> media_tex [[texture(4)]],
-    texture2d<float, access::write>  out_tex   [[texture(5)]],
-    constant StudioParams& p                   [[buffer(0)]],
+    texture2d<float, access::read>   up_tex     [[texture(0)]],
+    texture2d<float, access::sample> raw_tex    [[texture(1)]],
+    texture3d<float, access::sample> lut_tex    [[texture(2)]],
+    texture2d<float, access::sample> bokeh_tex  [[texture(3)]],
+    texture2d<float, access::sample> media_tex  [[texture(4)]],
+    texture2d<float, access::write>  out_tex    [[texture(5)]],
+    texture2d<float, access::sample> gimbal_tex [[texture(6)]],
+    constant StudioParams& p                    [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
     if (gid.x >= p.out_w || gid.y >= p.out_h) return;
@@ -756,9 +828,9 @@ kernel void cinema_cas_and_grade(
     uint ym = gid.y > 0 ? gid.y - 1 : 0;
     uint yp = gid.y < my ? gid.y + 1 : my;
 
-    float4 c4 = up_tex.read(gid);
-    float3 c = c4.rgb;
-    float fg_alpha = c4.a;
+    constexpr sampler matte_s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float3 c = up_tex.read(gid).rgb;
+    float fg_alpha = clamp(gimbal_tex.sample(matte_s, out_uv).a, 0.0, 1.0);
     float3 n = up_tex.read(uint2(gid.x, ym)).rgb;
     float3 s_px = up_tex.read(uint2(gid.x, yp)).rgb;
     float3 w_px = up_tex.read(uint2(xm, gid.y)).rgb;
