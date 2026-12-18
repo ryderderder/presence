@@ -117,13 +117,14 @@ impl StudioProcessor {
     }
 
     /// Processes a BGRA8 frame and returns `(output_bgra, ProcessTelemetry)`.
+    /// Output strictly matches the broadcast camera feed (including `config.mirror_camera`).
     pub fn process_frame(
         &mut self,
         frame: &VideoFrame,
         face: &FaceTrackingResult,
         config: &StudioConfig,
-        mirror: bool,
     ) -> (Vec<u8>, ProcessTelemetry) {
+        let mirror = config.mirror_camera;
         let w = frame.width as usize;
         let h = frame.height as usize;
         if w == 0 || h == 0 || frame.data.len() < w * h * 4 {
