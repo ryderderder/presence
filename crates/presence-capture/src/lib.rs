@@ -75,7 +75,10 @@ impl Default for RawFaceData {
 pub struct CapturedFrame {
     pub frame: VideoFrame,
     pub capture_ms: f32,
+    pub source_fps: f32,
     pub face: RawFaceData,
+    pub hw_exposure_supported: bool,
+    pub hw_wb_lock_supported: bool,
 }
 
 #[derive(Debug, Error)]
@@ -153,8 +156,11 @@ mod ffi {
         pub height: u32,
         pub frame_seq: u64,
         pub capture_ms: f32,
+        pub source_fps: f32,
         pub face: PresenceFaceData,
         pub permission_status: i32,
+        pub hw_exposure_supported: bool,
+        pub hw_wb_lock_supported: bool,
     }
 
     #[repr(C)]
@@ -179,6 +185,7 @@ mod ffi {
         pub fn presence_list_cameras(out_list: *mut PresenceCameraInfo, max_count: u32) -> u32;
         pub fn presence_camera_start(device_id: *const c_char);
         pub fn presence_camera_stop();
+        pub fn presence_camera_set_hardware(lock_exposure: bool, lock_wb: bool);
         pub fn presence_camera_poll_frame(
             last_seq: u64,
             out_header: *mut PresenceFrameHeader,
@@ -192,14 +199,23 @@ pub struct MacCaptureSession {
     last_seq: u64,
     scratch: Vec<u8>,
     pub permission: CameraPermission,
+    pub hw_exposure_supported: bool,
+    pub hw_wb_lock_supported: bool,
+    last_hw_lock_exp: bool,
+    last_hw_lock_wb: bool,
 }
 
 impl MacCaptureSession {
     pub fn new() -> Self {
         Self {
             last_seq: 0,
-            scratch: vec![0u8; 1920 * 1080 * 4],
+            // Preallocate enough for up to 4K source cameras (3840x2160x4)
+            scratch: vec![0u8; 3840 * 2160 * 4],
             permission: CameraPermission::NotDetermined,
+            hw_exposure_supported: false,
+            hw_wb_lock_supported: false,
+            last_hw_lock_exp: false,
+            last_hw_lock_wb: false,
         }
     }
 
@@ -251,6 +267,19 @@ impl MacCaptureSession {
         }
     }
 
+    /// Apply hardware camera locks (Auto-Exposure Lock / Auto-White-Balance Lock) when changed.
+    pub fn sync_hardware_controls(&mut self, lock_exposure: bool, lock_wb: bool) {
+        if lock_exposure == self.last_hw_lock_exp && lock_wb == self.last_hw_lock_wb {
+            return;
+        }
+        self.last_hw_lock_exp = lock_exposure;
+        self.last_hw_lock_wb = lock_wb;
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::presence_camera_set_hardware(lock_exposure, lock_wb);
+        }
+    }
+
     pub fn poll_frame(&mut self) -> Option<CapturedFrame> {
         #[cfg(target_os = "macos")]
         {
@@ -268,6 +297,8 @@ impl MacCaptureSession {
                 2 => CameraPermission::Denied,
                 _ => CameraPermission::NotDetermined,
             };
+            self.hw_exposure_supported = header.hw_exposure_supported;
+            self.hw_wb_lock_supported = header.hw_wb_lock_supported;
 
             if !got_frame {
                 return None;
@@ -300,6 +331,7 @@ impl MacCaptureSession {
                     captured_at: Instant::now(),
                 },
                 capture_ms: header.capture_ms,
+                source_fps: header.source_fps.max(1.0),
                 face: RawFaceData {
                     face_detected: f.face_detected,
                     face_x: f.face_x,
@@ -325,6 +357,8 @@ impl MacCaptureSession {
                     roll_deg: f.roll_deg,
                     ai_ms: f.ai_ms,
                 },
+                hw_exposure_supported: header.hw_exposure_supported,
+                hw_wb_lock_supported: header.hw_wb_lock_supported,
             })
         }
         #[cfg(not(target_os = "macos"))]

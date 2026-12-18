@@ -4063,6 +4063,7 @@ dependencies = [
  "image",
  "presence-ai",
  "presence-capture",
+ "presence-gpu",
  "presence-pipeline",
  "smallvec",
  "tracing",
@@ -4077,6 +4078,15 @@ dependencies = [
  "presence-pipeline",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "presence-gpu"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

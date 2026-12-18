@@ -116,6 +116,189 @@ impl StudioProcessor {
         self.last_eye_offset_norm
     }
 
+    /// Updates the Studio Virtual PTZ Gimbal smoothly at display refresh rate (60 Hz)
+    /// so virtual camera motion stays liquid-smooth even on 30 FPS webcams.
+    pub fn update_gimbal(
+        &mut self,
+        face: &FaceTrackingResult,
+        config: &StudioConfig,
+        dt: f32,
+    ) -> gimbal::GimbalTransform {
+        self.gimbal.update(face, config, dt)
+    }
+
+    /// Runs ONLY Eye Contact (DeepWarp CoreML / Rigid Iris) and optional Tracking HUD
+    /// directly on the source camera frame (leaving Gimbal, 4K Upscaling, Frame Gen,
+    /// and Color Grading to the Apple Silicon Metal GPU engine).
+    pub fn process_eye_contact_stage(
+        &mut self,
+        frame: &VideoFrame,
+        face: &FaceTrackingResult,
+        config: &StudioConfig,
+    ) -> (Vec<u8>, ProcessTelemetry) {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        if w == 0 || h == 0 || frame.data.len() < w * h * 4 {
+            return (frame.data.clone(), ProcessTelemetry::default());
+        }
+
+        let now = Instant::now();
+        let dt = self
+            .last_time
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(1.0 / 30.0)
+            .clamp(1.0 / 120.0, 0.15);
+        self.last_time = Some(now);
+
+        let target_fade = if face.face_detected && config.eye_contact_enabled {
+            1.0
+        } else {
+            0.0
+        };
+        let tau = if target_fade > self.effect_fade {
+            0.08
+        } else {
+            0.16
+        };
+        let fade_alpha = 1.0 - (-dt / tau).exp();
+        self.effect_fade += (target_fade - self.effect_fade) * fade_alpha;
+
+        let (eye_r, eye_l) = if face.face_detected {
+            extract_ordered_eyes(&frame.data, w, h, face)
+        } else {
+            self.filter_r.reset();
+            self.filter_l.reset();
+            (None, None)
+        };
+
+        if let (Some(er), Some(el)) = (&eye_r, &eye_l) {
+            let ox = ((er.iris.x - er.center.x) / er.eye_w + (el.iris.x - el.center.x) / el.eye_w)
+                * 0.5;
+            let oy = ((er.iris.y - er.center.y) / er.eye_w + (el.iris.y - el.center.y) / el.eye_w)
+                * 0.5;
+            self.last_eye_offset_norm = Some([ox, oy]);
+        }
+
+        let gaze_timer = StageTimer::start();
+        let mut active_gaze_ang = (0.0f32, 0.0f32);
+        let mut out_buf = frame.data[..w * h * 4].to_vec();
+
+        if self.effect_fade > 0.02
+            && let (Some(er), Some(el)) = (&eye_r, &eye_l)
+        {
+            let width_ratio = er.eye_w.min(el.eye_w) / er.eye_w.max(el.eye_w).max(1.0);
+            let yaw_fade = smoothstep(width_ratio, 0.42, 0.65)
+                * (1.0 - smoothstep(face.yaw_deg.abs(), 24.0, 42.0));
+            let blink_r = smoothstep(er.ear, 0.13, 0.22);
+            let blink_l = smoothstep(el.ear, 0.13, 0.22);
+
+            let target_r = [
+                er.center.x + config.eye_horizontal_bias * er.eye_w,
+                er.center.y - config.eye_vertical_lift * er.eye_w,
+            ];
+            let target_l = [
+                el.center.x + config.eye_horizontal_bias * el.eye_w,
+                el.center.y - config.eye_vertical_lift * el.eye_w,
+            ];
+
+            let raw_dr = [
+                (target_r[0] - er.iris.x)
+                    * config.eye_contact_strength
+                    * blink_r
+                    * yaw_fade
+                    * self.effect_fade,
+                (target_r[1] - er.iris.y)
+                    * config.eye_contact_strength
+                    * blink_r
+                    * yaw_fade
+                    * self.effect_fade,
+            ];
+            let raw_dl = [
+                (target_l[0] - el.iris.x)
+                    * config.eye_contact_strength
+                    * blink_l
+                    * yaw_fade
+                    * self.effect_fade,
+                (target_l[1] - el.iris.y)
+                    * config.eye_contact_strength
+                    * blink_l
+                    * yaw_fade
+                    * self.effect_fade,
+            ];
+
+            let sm_r = self.filter_r.filter(raw_dr, dt);
+            let sm_l = self.filter_l.filter(raw_dl, dt);
+
+            let use_neural = config.eye_contact_engine == EyeContactEngine::NeuralDeepWarp
+                && self.neural.is_some();
+
+            if use_neural {
+                if let Some(neural) = &mut self.neural {
+                    let (vr, hr) = neural.displacement_to_angles(true, sm_r[0], sm_r[1], er.eye_len);
+                    let (vl, hl) =
+                        neural.displacement_to_angles(false, sm_l[0], sm_l[1], el.eye_len);
+
+                    let mut ang_v = (vr + vl) * 0.5;
+                    let mut ang_h = (hr + hl) * 0.5;
+                    ang_v = 14.0 * (ang_v / 14.0).tanh();
+                    ang_h = 18.0 * (ang_h / 18.0).tanh();
+                    active_gaze_ang = (ang_v, ang_h);
+
+                    if ang_v.abs() + ang_h.abs() >= 0.6 {
+                        let blend = self.effect_fade * yaw_fade * blink_r.min(blink_l);
+                        let _ = neural.correct_eye(&mut out_buf, w, h, er, ang_v, ang_h, blend);
+                        let _ = neural.correct_eye(&mut out_buf, w, h, el, ang_v, ang_h, blend);
+                    }
+                }
+            } else {
+                let mean_dx = (sm_r[0] / er.eye_w + sm_l[0] / el.eye_w) * 0.5;
+                let mean_dy = (sm_r[1] / er.eye_w + sm_l[1] / el.eye_w) * 0.5;
+                apply_rigid_iris(
+                    &mut out_buf,
+                    w,
+                    h,
+                    er,
+                    [mean_dx * er.eye_w, mean_dy * er.eye_w],
+                    1.0,
+                );
+                apply_rigid_iris(
+                    &mut out_buf,
+                    w,
+                    h,
+                    el,
+                    [mean_dx * el.eye_w, mean_dy * el.eye_w],
+                    1.0,
+                );
+                active_gaze_ang = (mean_dy * -45.0, mean_dx * 45.0);
+            }
+
+            if config.show_tracking_hud {
+                draw_eye_hud(&mut out_buf, w, h, er, target_r);
+                draw_eye_hud(&mut out_buf, w, h, el, target_l);
+                draw_face_brackets(&mut out_buf, w, h, face.face_bounds);
+            }
+        } else if config.show_tracking_hud && face.face_detected {
+            draw_face_brackets(&mut out_buf, w, h, face.face_bounds);
+            if let Some(er) = &eye_r {
+                draw_eye_hud(&mut out_buf, w, h, er, [er.center.x, er.center.y]);
+            }
+            if let Some(el) = &eye_l {
+                draw_eye_hud(&mut out_buf, w, h, el, [el.center.x, el.center.y]);
+            }
+        }
+
+        let gaze_ms = gaze_timer.elapsed_ms();
+        let telemetry = ProcessTelemetry {
+            gaze_ms,
+            render_ms: 0.0,
+            active_gaze_ang,
+            gimbal_zoom: 1.0,
+            neural_backend: self.neural_backend.clone(),
+            last_eye_offset_norm: self.last_eye_offset_norm,
+        };
+        (out_buf, telemetry)
+    }
+
     /// Processes a BGRA8 frame and returns `(output_bgra, ProcessTelemetry)`.
     /// Output strictly matches the broadcast camera feed (including `config.mirror_camera`).
     pub fn process_frame(

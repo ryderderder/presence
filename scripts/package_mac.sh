@@ -4,17 +4,28 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT_DIR/Presence.app"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+PROFILE="${1:-release}"
 
-"$CARGO" build --manifest-path "$ROOT_DIR/Cargo.toml" -p presence-app
+if [ "$PROFILE" = "debug" ]; then
+    "$CARGO" build --offline --manifest-path "$ROOT_DIR/Cargo.toml" -p presence-app
+    BIN_PATH="$ROOT_DIR/target/debug/presence-app"
+else
+    "$CARGO" build --offline --release --manifest-path "$ROOT_DIR/Cargo.toml" -p presence-app
+    BIN_PATH="$ROOT_DIR/target/release/presence-app"
+fi
 
 rm -rf "$APP_DIR"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/models"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/models" "$APP_DIR/Contents/Resources/luts"
 
-cp "$ROOT_DIR/target/debug/presence-app" "$APP_DIR/Contents/MacOS/Presence"
+cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Presence"
 
 if [ -d "$ROOT_DIR/models" ]; then
     cp -f "$ROOT_DIR/models/"*.onnx "$APP_DIR/Contents/Resources/models/" 2>/dev/null || true
     cp -f "$ROOT_DIR/models/"*.json "$APP_DIR/Contents/Resources/models/" 2>/dev/null || true
+fi
+
+if [ -d "$ROOT_DIR/assets/luts" ]; then
+    cp -f "$ROOT_DIR/assets/luts/"*.cube "$APP_DIR/Contents/Resources/luts/" 2>/dev/null || true
 fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
@@ -29,9 +40,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleIdentifier</key>
     <string>dev.presence.studio</string>
     <key>CFBundleVersion</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2.0</string>
+    <string>0.3.0</string>
     <key>CFBundleExecutable</key>
     <string>Presence</string>
     <key>CFBundlePackageType</key>
@@ -41,10 +52,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSCameraUsageDescription</key>
-    <string>Presence uses your camera locally for real-time face tracking, eye contact, and studio effects.</string>
+    <string>Presence uses your camera locally for real-time 4K upscaling, 60 FPS frame generation, color grading, face tracking, and eye contact.</string>
 </dict>
 </plist>
 PLIST
 
 codesign --force --deep --sign - "$APP_DIR"
-echo "Packaged $APP_DIR"
+echo "Packaged $APP_DIR ($PROFILE)"

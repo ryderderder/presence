@@ -2,12 +2,19 @@ use gpui::*;
 use image::{Frame, RgbaImage};
 use presence_ai::{BoundingBox, FaceTrackingResult, Point2D, ProcessTelemetry, StudioProcessor};
 use presence_capture::{CameraDevice, CameraPermission, MacCaptureSession, RawFaceData};
+use presence_gpu::{lut::CubeLut3D, MetalStudioEngine, MetalStudioParams};
 use presence_pipeline::{
-    EyeContactEngine, FramingPreset, LatencyMetrics, ProfileStore, StudioConfig,
+    ColorPreset, EyeContactEngine, FramingPreset, LatencyMetrics, ProfileStore, StudioConfig,
+    UpscaleResolution,
 };
 use smallvec::smallvec;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::warn;
+
+const PREVIEW_W: u32 = 1280;
+const PREVIEW_H: u32 = 720;
 
 struct PresenceApp {
     profiles: ProfileStore,
@@ -18,15 +25,29 @@ struct PresenceApp {
     active_device_idx: usize,
     capture: MacCaptureSession,
     processor: StudioProcessor,
+    gpu: Option<MetalStudioEngine>,
     current_image: Option<Arc<RenderImage>>,
     last_face: FaceTrackingResult,
-    last_frame_instant: Option<Instant>,
+    last_source_arrival: Option<Instant>,
+    last_output_instant: Option<Instant>,
+    last_tick_instant: Instant,
+    source_period_s: f32,
+    src_w: u32,
+    src_h: u32,
+    needs_rerender: bool,
     calibrated: bool,
-    // Collapsible dropdown states
+    available_luts: Vec<PathBuf>,
+    active_lut_idx: Option<usize>,
+
+    // Collapsible feature dropdown states
     profiles_open: bool,
     eye_contact_open: bool,
     face_tracking_open: bool,
+    upscaling_open: bool,
+    frame_gen_open: bool,
+    color_camera_open: bool,
     camera_output_open: bool,
+
     status_toast: Option<(String, Instant)>,
 }
 
@@ -38,6 +59,14 @@ impl PresenceApp {
         capture.start(first_id);
 
         let processor = StudioProcessor::new();
+        let mut gpu = match MetalStudioEngine::new() {
+            Ok(engine) => Some(engine),
+            Err(e) => {
+                warn!("Metal GPU engine unavailable ({e})");
+                None
+            }
+        };
+
         let profiles = ProfileStore::load();
         let mut config = profiles.active_profile().config.clone();
         if !processor.has_neural_model() {
@@ -45,6 +74,20 @@ impl PresenceApp {
         }
         let neural_backend = processor.neural_backend.clone();
 
+        let available_luts = discover_lut_files();
+        let mut active_lut_idx = None;
+        if let Some(saved_lut) = &config.lut_path
+            && let Some(idx) = available_luts
+                .iter()
+                .position(|p| p.to_string_lossy() == saved_lut.as_str())
+            && let Some(engine) = &mut gpu
+            && let Ok(parsed) = CubeLut3D::load_from_file(&available_luts[idx])
+            && engine.load_lut(&parsed).is_ok()
+        {
+            active_lut_idx = Some(idx);
+        }
+
+        // Drive true 60 Hz display/render cadence for Optical-Flow Frame Generation & silky Gimbal
         cx.spawn(async |this, cx| {
             loop {
                 cx.background_executor()
@@ -75,13 +118,25 @@ impl PresenceApp {
             active_device_idx: 0,
             capture,
             processor,
+            gpu,
             current_image: None,
             last_face: FaceTrackingResult::default(),
-            last_frame_instant: None,
+            last_source_arrival: None,
+            last_output_instant: None,
+            last_tick_instant: Instant::now(),
+            source_period_s: 1.0 / 30.0,
+            src_w: 1280,
+            src_h: 720,
+            needs_rerender: false,
             calibrated: false,
+            available_luts,
+            active_lut_idx,
             profiles_open: false,
-            eye_contact_open: true,
+            eye_contact_open: false,
             face_tracking_open: false,
+            upscaling_open: true,
+            frame_gen_open: false,
+            color_camera_open: false,
             camera_output_open: false,
             status_toast: None,
         }
@@ -89,6 +144,10 @@ impl PresenceApp {
 
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.status_toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn mark_changed(&mut self) {
+        self.needs_rerender = true;
     }
 
     fn is_dirty(&self) -> bool {
@@ -102,10 +161,72 @@ impl PresenceApp {
             if !self.processor.has_neural_model() {
                 self.config.eye_contact_engine = EyeContactEngine::RigidIris;
             }
+            self.sync_lut_from_config();
             self.profiles.save();
             self.profiles_open = false;
+            self.needs_rerender = true;
             let name = self.profiles.active_profile().name.clone();
             self.set_toast(format!("Loaded \"{}\"", name));
+        }
+    }
+
+    fn sync_lut_from_config(&mut self) {
+        if let Some(path_str) = &self.config.lut_path {
+            if let Ok(parsed) = CubeLut3D::load_from_file(Path::new(path_str))
+                && let Some(gpu) = &mut self.gpu
+                && gpu.load_lut(&parsed).is_ok()
+            {
+                self.active_lut_idx = self
+                    .available_luts
+                    .iter()
+                    .position(|p| p.to_string_lossy() == path_str.as_str());
+                return;
+            }
+        }
+        self.active_lut_idx = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.clear_lut();
+        }
+    }
+
+    fn cycle_lut(&mut self) {
+        self.available_luts = discover_lut_files();
+        if self.available_luts.is_empty() {
+            self.set_toast("Drop .cube LUTs in ~/Library/Application Support/Presence/LUTs");
+            return;
+        }
+        let next_idx = match self.active_lut_idx {
+            None => Some(0),
+            Some(i) if i + 1 < self.available_luts.len() => Some(i + 1),
+            Some(_) => None,
+        };
+        match next_idx {
+            Some(idx) => {
+                let path = self.available_luts[idx].clone();
+                match CubeLut3D::load_from_file(&path) {
+                    Ok(lut) => {
+                        let title = lut.title.clone();
+                        if let Some(gpu) = &mut self.gpu
+                            && gpu.load_lut(&lut).is_ok()
+                        {
+                            self.active_lut_idx = Some(idx);
+                            self.config.lut_path = Some(path.to_string_lossy().into_owned());
+                            self.needs_rerender = true;
+                            self.set_toast(format!("LUT: {}", title));
+                        }
+                    }
+                    Err(e) => self.set_toast(format!("LUT error: {}", e)),
+                }
+            }
+            None => {
+                self.active_lut_idx = None;
+                self.config.lut_path = None;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.clear_lut();
+                }
+                self.needs_rerender = true;
+                self.set_toast("3D LUT Off");
+            }
         }
     }
 
@@ -125,6 +246,8 @@ impl PresenceApp {
         let old_name = self.profiles.active_profile().name.clone();
         if self.profiles.delete_active() {
             self.config = self.profiles.active_profile().config.clone();
+            self.sync_lut_from_config();
+            self.needs_rerender = true;
             self.set_toast(format!("Deleted \"{}\"", old_name));
         }
     }
@@ -144,6 +267,7 @@ impl PresenceApp {
             self.config.eye_horizontal_bias = ox.clamp(-0.30, 0.30);
             self.config.eye_vertical_lift = (-oy).clamp(-0.20, 0.32);
             self.calibrated = true;
+            self.needs_rerender = true;
             self.set_toast("Calibrated to camera lens");
         }
     }
@@ -152,49 +276,239 @@ impl PresenceApp {
         self.config.eye_horizontal_bias = 0.0;
         self.config.eye_vertical_lift = 0.14;
         self.calibrated = false;
+        self.needs_rerender = true;
         self.set_toast("Reset eye calibration");
     }
 
-    fn poll_and_process(&mut self, window: &mut Window) {
+    fn reset_color_grade(&mut self) {
+        self.config.color_preset = ColorPreset::Natural;
+        self.config.exposure_ev = 0.0;
+        self.config.contrast = 0.0;
+        self.config.highlights = 0.0;
+        self.config.shadows = 0.0;
+        self.config.temperature = 0.0;
+        self.config.tint = 0.0;
+        self.config.saturation = 0.0;
+        self.config.vibrance = 0.0;
+        self.config.clarity = 0.0;
+        self.config.lut_path = None;
+        self.active_lut_idx = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.clear_lut();
+        }
+        self.needs_rerender = true;
+        self.set_toast("Reset color grade");
+    }
+
+    /// Saves a genuine full-resolution PNG (e.g., 3840x2160 4K UHD) straight from the Metal GPU!
+    fn snap_full_res_photo(&mut self) {
+        let Some(gpu) = &self.gpu else {
+            self.set_toast("Metal GPU not ready");
+            return;
+        };
+        let (out_w, out_h) = self.config.upscale_resolution.dimensions(self.src_w, self.src_h);
+        let Some((w, h, mut bgra)) = gpu.read_full_resolution_bgra(out_w, out_h) else {
+            self.set_toast("Waiting for first frame…");
+            return;
+        };
+        // Swizzle BGRA -> RGBA for standard PNG output
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        let Some(img_buf) = RgbaImage::from_raw(w, h, bgra) else {
+            return;
+        };
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        let dir = PathBuf::from(home).join("Pictures").join("Presence");
+        let _ = std::fs::create_dir_all(&dir);
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let tag = self.config.upscale_resolution.label().replace(' ', "_");
+        let path = dir.join(format!("Presence_{}_{}x{}_{}.png", tag, w, h, secs));
+        match img_buf.save(&path) {
+            Ok(()) => self.set_toast(format!("Saved {}x{} PNG → Pictures/Presence", w, h)),
+            Err(e) => self.set_toast(format!("Save failed: {}", e)),
+        }
+    }
+
+    fn poll_and_render(&mut self, window: &mut Window) {
+        let now = Instant::now();
+        let tick_dt = now
+            .duration_since(self.last_tick_instant)
+            .as_secs_f32()
+            .clamp(1.0 / 120.0, 0.15);
+        self.last_tick_instant = now;
+
         if let Some((_, ts)) = &self.status_toast
             && ts.elapsed() > Duration::from_secs(3)
         {
             self.status_toast = None;
         }
 
+        // Sync AVFoundation hardware exposure / white balance locks
+        self.capture
+            .sync_hardware_controls(self.config.lock_hw_exposure, self.config.lock_hw_white_balance);
+
+        // 1. Check if a new real camera frame arrived (~30 FPS)
+        let mut got_new_camera_frame = false;
         if let Some(captured) = self.capture.poll_frame() {
-            let now = Instant::now();
-            if let Some(prev) = self.last_frame_instant {
-                let dt = now.duration_since(prev).as_secs_f32();
-                if dt > 0.001 {
-                    let inst_fps = 1.0 / dt;
-                    self.metrics.fps = if self.metrics.fps == 0.0 {
-                        inst_fps
-                    } else {
-                        self.metrics.fps * 0.85 + inst_fps * 0.15
-                    };
-                }
-            }
-            self.last_frame_instant = Some(now);
+            got_new_camera_frame = true;
+            self.src_w = captured.frame.width;
+            self.src_h = captured.frame.height;
+            self.metrics.src_width = self.src_w;
+            self.metrics.src_height = self.src_h;
+            self.metrics.source_fps = captured.source_fps;
+            self.metrics.capture_ms = captured.capture_ms;
+            self.metrics.vision_ms = captured.face.ai_ms;
+            self.source_period_s = (1.0 / captured.source_fps.max(10.0)).clamp(0.015, 0.10);
+            self.last_source_arrival = Some(now);
 
             let face = convert_face(&captured.face);
             self.last_face = face.clone();
 
-            let (processed_bgra, telemetry) =
+            // Run DeepWarp CoreML / Rigid Iris Eye Contact on the new source frame
+            let (eye_bgra, eye_telemetry) =
                 self.processor
-                    .process_frame(&captured.frame, &face, &self.config);
+                    .process_eye_contact_stage(&captured.frame, &face, &self.config);
+            self.metrics.gaze_ms = eye_telemetry.gaze_ms;
+            self.telemetry = eye_telemetry;
 
-            self.metrics.capture_ms = captured.capture_ms;
-            self.metrics.vision_ms = captured.face.ai_ms;
-            self.metrics.gaze_ms = telemetry.gaze_ms;
-            self.metrics.render_ms = telemetry.render_ms;
-            self.metrics.total_ms =
-                captured.capture_ms + telemetry.gaze_ms + telemetry.render_ms;
-            self.telemetry = telemetry;
+            // Upload to Apple Silicon Metal GPU + compute 3-level optical flow pyramid
+            if let Some(gpu) = &mut self.gpu {
+                let need_flow = self.config.frame_gen_enabled || self.config.denoise_strength > 0.01;
+                let flow_ms = gpu.push_source_frame(
+                    &eye_bgra,
+                    &captured.frame.data,
+                    self.src_w,
+                    self.src_h,
+                    need_flow,
+                );
+                self.metrics.flow_ms = flow_ms;
+            }
+        }
 
-            if let Some(rgba) =
-                RgbaImage::from_raw(captured.frame.width, captured.frame.height, processed_bgra)
-            {
+        // 2. Decide whether to render this 60 Hz display tick:
+        //    - Always on a new real camera frame
+        //    - Always on intermediate 60 Hz ticks when Frame Generation is ON
+        //    - Immediately when user tweaks a studio setting
+        let has_gpu_frame = self.gpu.as_ref().is_some_and(|g| g.has_frame());
+        let should_render = has_gpu_frame
+            && (got_new_camera_frame || self.config.frame_gen_enabled || self.needs_rerender);
+
+        if !should_render {
+            return;
+        }
+        self.needs_rerender = false;
+
+        // Smooth 60 Hz Studio Gimbal PTZ update
+        let gimbal = self
+            .processor
+            .update_gimbal(&self.last_face, &self.config, tick_dt);
+        self.telemetry.gimbal_zoom = gimbal.zoom;
+
+        // Compute monotonic Frame Generation phase (0.0 -> 0.5 -> 1.0 between source frames)
+        let (interp_alpha, fg_latency_ms) = if self.config.frame_gen_enabled {
+            let elapsed = self
+                .last_source_arrival
+                .map(|t| now.duration_since(t).as_secs_f32())
+                .unwrap_or(0.0);
+            let alpha = (elapsed / self.source_period_s).clamp(0.0, 1.0);
+            (alpha, self.source_period_s * 500.0) // half a source frame (~16.7ms at 30fps)
+        } else {
+            (1.0, 0.0)
+        };
+
+        let (out_w, out_h) = self
+            .config
+            .upscale_resolution
+            .dimensions(self.src_w, self.src_h);
+        self.metrics.out_width = out_w;
+        self.metrics.out_height = out_h;
+
+        let face_cx = if self.last_face.face_detected {
+            self.last_face.face_bounds.x + self.last_face.face_bounds.width * 0.5
+        } else {
+            0.5
+        };
+        let face_cy = if self.last_face.face_detected {
+            self.last_face.face_bounds.y + self.last_face.face_bounds.height * 0.42
+        } else {
+            0.42
+        };
+
+        let grade_on = self.config.color_grading_enabled;
+        let gpu_params = MetalStudioParams {
+            src_w: self.src_w,
+            src_h: self.src_h,
+            out_w,
+            out_h,
+            preview_w: PREVIEW_W,
+            preview_h: PREVIEW_H,
+            interp_alpha,
+            motion_sensitivity: self.config.motion_sensitivity,
+            denoise_strength: self.config.denoise_strength,
+            frame_gen_active: u32::from(self.config.frame_gen_enabled),
+            upscale_sharpness: self.config.upscale_sharpness,
+            skin_protection: self.config.skin_protection,
+            micro_grain: self.config.micro_grain,
+            lens_vignette: self.config.lens_vignette,
+            gimbal_cx: gimbal.cx,
+            gimbal_cy: gimbal.cy,
+            gimbal_zoom: gimbal.zoom,
+            gimbal_roll_cos: gimbal.roll_rad.cos(),
+            gimbal_roll_sin: gimbal.roll_rad.sin(),
+            mirror_camera: u32::from(self.config.mirror_camera),
+            show_before_after: u32::from(self.config.show_before_after),
+            loupe_4k_mode: u32::from(self.config.loupe_4k_mode),
+            exposure_ev: if grade_on { self.config.exposure_ev } else { 0.0 },
+            contrast: if grade_on { self.config.contrast } else { 0.0 },
+            highlights: if grade_on { self.config.highlights } else { 0.0 },
+            shadows: if grade_on { self.config.shadows } else { 0.0 },
+            temperature: if grade_on { self.config.temperature } else { 0.0 },
+            tint: if grade_on { self.config.tint } else { 0.0 },
+            saturation: if grade_on { self.config.saturation } else { 0.0 },
+            vibrance: if grade_on { self.config.vibrance } else { 0.0 },
+            clarity: if grade_on { self.config.clarity } else { 0.0 },
+            color_preset: if grade_on {
+                self.config.color_preset.as_shader_id()
+            } else {
+                0
+            },
+            lut_intensity: if grade_on { self.config.lut_intensity } else { 0.0 },
+            has_custom_lut: 0, // overwritten by Metal engine
+            frame_counter: 0,
+            face_cx,
+            face_cy,
+        };
+
+        if let Some(gpu) = &mut self.gpu {
+            let (preview_bgra, gpu_render_ms) = gpu.render_preview(gpu_params);
+
+            // Track live output FPS
+            if let Some(prev_out) = self.last_output_instant {
+                let dt_out = now.duration_since(prev_out).as_secs_f32();
+                if dt_out > 0.001 {
+                    let inst = 1.0 / dt_out;
+                    self.metrics.output_fps = if self.metrics.output_fps == 0.0 {
+                        inst
+                    } else {
+                        self.metrics.output_fps * 0.85 + inst * 0.15
+                    };
+                }
+            }
+            self.last_output_instant = Some(now);
+
+            self.metrics.gpu_render_ms = gpu_render_ms;
+            self.metrics.frame_gen_latency_ms = fg_latency_ms;
+            self.metrics.total_ms = self.metrics.capture_ms
+                + self.metrics.gaze_ms
+                + self.metrics.flow_ms
+                + gpu_render_ms
+                + fg_latency_ms;
+
+            if let Some(rgba) = RgbaImage::from_raw(PREVIEW_W, PREVIEW_H, preview_bgra) {
                 let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
                 if let Some(old) = self.current_image.replace(render_img) {
                     let _ = window.drop_image(old);
@@ -202,6 +516,44 @@ impl PresenceApp {
             }
         }
     }
+}
+
+fn discover_lut_files() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    dirs.push(
+        PathBuf::from(&home)
+            .join("Library")
+            .join("Application Support")
+            .join("Presence")
+            .join("LUTs"),
+    );
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(macos_dir) = exe.parent()
+    {
+        dirs.push(macos_dir.join("../Resources/luts"));
+    }
+    dirs.push(PathBuf::from(
+        "/Users/rywo/.gemini/antigravity/scratch/presence/assets/luts",
+    ));
+
+    let mut found = Vec::new();
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("cube"))
+                {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 fn convert_face(raw: &RawFaceData) -> FaceTrackingResult {
@@ -240,20 +592,9 @@ fn convert_face(raw: &RawFaceData) -> FaceTrackingResult {
 
 impl Render for PresenceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.poll_and_process(window);
+        self.poll_and_render(window);
 
-        let eye_on = self.config.eye_contact_enabled;
-        let engine = self.config.eye_contact_engine;
-        let strength = self.config.eye_contact_strength;
-        let lift = self.config.eye_vertical_lift;
-        let h_bias = self.config.eye_horizontal_bias;
-        let track_on = self.config.face_tracking_enabled;
-        let framing = self.config.framing_preset;
-        let smoothing = self.config.auto_frame_smoothing;
-        let horizon_on = self.config.auto_level_horizon;
-        let mirror_cam = self.config.mirror_camera;
-        let compare_on = self.config.show_before_after;
-        let hud_on = self.config.show_tracking_hud;
+        let cfg = self.config.clone();
         let budget_ok = self.metrics.within_live_budget();
         let dirty = self.is_dirty();
         let active_profile_name = self.profiles.active_profile().name.clone();
@@ -272,6 +613,18 @@ impl Render for PresenceApp {
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "Default Camera".to_string());
 
+        let gpu_name = self
+            .gpu
+            .as_ref()
+            .map(|g| g.device_name.clone())
+            .unwrap_or_else(|| "CPU".to_string());
+        let lut_label = self
+            .gpu
+            .as_ref()
+            .and_then(|g| g.active_lut_name.clone())
+            .unwrap_or_else(|| "None (Click to Load)".to_string());
+
+        // ================= STAGE VIEW =================
         let stage_content = if let Some(image) = self.current_image.clone() {
             let mut stage = div()
                 .relative()
@@ -287,8 +640,7 @@ impl Render for PresenceApp {
                         .rounded_xl(),
                 );
 
-            // Split-screen side labels so user clearly knows which side is Original vs Presence
-            if compare_on {
+            if cfg.show_before_after {
                 stage = stage
                     .child(
                         div()
@@ -320,11 +672,28 @@ impl Render for PresenceApp {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(0xffffff))
-                            .child("PRESENCE"),
+                            .child(format!("PRESENCE • {}", cfg.upscale_resolution.label())),
                     );
             }
 
-            // Broadcast parity indicator badge at bottom-left
+            if cfg.loupe_4k_mode {
+                stage = stage.child(
+                    div()
+                        .absolute()
+                        .top_4()
+                        .left_1_2()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(rgba(0xfaa61add))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0x111216))
+                        .child("100% 4K PIXEL LOUPE"),
+                );
+            }
+
+            // WYSIWYG Broadcast & Pipeline Resolution Badge
             stage = stage.child(
                 div()
                     .absolute()
@@ -336,11 +705,18 @@ impl Render for PresenceApp {
                     .bg(rgba(0x111216bf))
                     .text_xs()
                     .text_color(rgb(0xb5bac1))
-                    .child(if mirror_cam {
-                        "Broadcast Output • Mirrored"
-                    } else {
-                        "Broadcast Output • True Orientation"
-                    }),
+                    .child(format!(
+                        "{}×{} → {}×{} • {}",
+                        self.metrics.src_width,
+                        self.metrics.src_height,
+                        self.metrics.out_width,
+                        self.metrics.out_height,
+                        if cfg.mirror_camera {
+                            "Mirrored Broadcast"
+                        } else {
+                            "True Orientation"
+                        }
+                    )),
             );
 
             if let Some((msg, _)) = &self.status_toast {
@@ -366,7 +742,7 @@ impl Render for PresenceApp {
                     "Camera access denied. Enable camera permission for Presence in System Settings → Privacy & Security → Camera."
                 }
                 CameraPermission::NotDetermined => "Requesting macOS camera permission…",
-                CameraPermission::Authorized => "Starting AVFoundation camera stream…",
+                CameraPermission::Authorized => "Starting AVFoundation 1080p stream + Metal GPU…",
             };
             div()
                 .size_full()
@@ -375,76 +751,57 @@ impl Render for PresenceApp {
                 .items_center()
                 .justify_center()
                 .px_8()
-                .child(
-                    div()
-                        .text_base()
-                        .text_color(rgb(0xb5bac1))
-                        .child(status_msg),
-                )
+                .child(div().text_base().text_color(rgb(0xb5bac1)).child(status_msg))
         };
 
-        // Build Profiles Dropdown Card
-        let mut profiles_card = div()
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_2()
-            .rounded_lg()
-            .bg(rgb(0x13151a))
-            .border_1()
-            .border_color(rgb(0x262933))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("profiles-dropdown-btn")
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.profiles_open = !this.profiles_open;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x949ba4))
-                                    .child(if self.profiles_open { "▾" } else { "▸" }),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(format!(
-                                        "{}{}",
-                                        active_profile_name,
-                                        if dirty { " •" } else { "" }
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("profile-save-btn")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .text_xs()
-                            .cursor_pointer()
-                            .bg(if dirty { rgb(0x3ba55c) } else { rgb(0x232632) })
-                            .text_color(if dirty { rgb(0xffffff) } else { rgb(0x949ba4) })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_active_profile();
-                                cx.notify();
-                            }))
-                            .child("Save"),
-                    ),
-            );
+        // ================= 1. PROFILES CARD =================
+        let mut profiles_card = card_shell(false).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("profiles-dropdown-btn")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.profiles_open = !this.profiles_open;
+                            cx.notify();
+                        }))
+                        .child(chevron(self.profiles_open))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!(
+                                    "{}{}",
+                                    active_profile_name,
+                                    if dirty { " •" } else { "" }
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("profile-save-btn")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(if dirty { rgb(0x3ba55c) } else { rgb(0x232632) })
+                        .text_color(if dirty { rgb(0xffffff) } else { rgb(0x949ba4) })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_active_profile();
+                            cx.notify();
+                        }))
+                        .child("Save"),
+                ),
+        );
 
         if self.profiles_open {
             let mut list = div().flex().flex_col().gap_1().pt_1();
@@ -467,7 +824,7 @@ impl Render for PresenceApp {
                         .child(name),
                 );
             }
-            let mut actions = div().flex().gap_2().pt_1().text_xs().child(
+            let mut actions = div().flex().gap_1p5().pt_1().text_xs().child(
                 div()
                     .id("profile-new-btn")
                     .flex_1()
@@ -505,194 +862,675 @@ impl Render for PresenceApp {
             profiles_card = profiles_card.child(list).child(actions);
         }
 
-        // Build Eye Contact Collapsible Card
-        let mut eye_card = div()
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_2p5()
-            .rounded_lg()
-            .bg(rgb(0x13151a))
-            .border_1()
-            .border_color(if eye_on { rgb(0x3c4373) } else { rgb(0x262933) })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("eye-dropdown-header")
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.eye_contact_open = !this.eye_contact_open;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x949ba4))
-                                    .child(if self.eye_contact_open { "▾" } else { "▸" }),
-                            )
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Eye Contact")),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-eye-contact")
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .bg(if eye_on { rgb(0x5865f2) } else { rgb(0x262933) })
-                            .text_color(if eye_on { rgb(0xffffff) } else { rgb(0x949ba4) })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.config.eye_contact_enabled = !this.config.eye_contact_enabled;
-                                cx.notify();
-                            }))
-                            .child(if eye_on { "ON" } else { "OFF" }),
-                    ),
-            );
+        // ================= 2. 4K UPSCALING CARD =================
+        let is_upscaling = cfg.upscale_resolution != UpscaleResolution::Native;
+        let mut upscale_card = card_shell(is_upscaling).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("upscale-header")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.upscaling_open = !this.upscaling_open;
+                            cx.notify();
+                        }))
+                        .child(chevron(self.upscaling_open))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("4K Upscaling"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("toggle-4k-quick")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .bg(if is_upscaling {
+                            rgb(0x5865f2)
+                        } else {
+                            rgb(0x262933)
+                        })
+                        .text_color(if is_upscaling {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0x949ba4)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.upscale_resolution =
+                                if this.config.upscale_resolution == UpscaleResolution::Native {
+                                    UpscaleResolution::Uhd4K
+                                } else {
+                                    UpscaleResolution::Native
+                                };
+                            this.mark_changed();
+                            cx.notify();
+                        }))
+                        .child(cfg.upscale_resolution.label()),
+                ),
+        );
+
+        if self.upscaling_open {
+            upscale_card = upscale_card
+                .child(
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(res_chip("Native", UpscaleResolution::Native, cfg.upscale_resolution, cx))
+                        .child(res_chip("2K QHD", UpscaleResolution::Qhd2K, cfg.upscale_resolution, cx))
+                        .child(res_chip("4K UHD", UpscaleResolution::Uhd4K, cfg.upscale_resolution, cx)),
+                )
+                .child(stepper_row(
+                    "sharp",
+                    "Lens Crispness",
+                    format!("{:.0}%", cfg.upscale_sharpness * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.upscale_sharpness = (this.config.upscale_sharpness - 0.08).clamp(0.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.upscale_sharpness = (this.config.upscale_sharpness + 0.08).clamp(0.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "denoise",
+                    "Sensor Denoise",
+                    format!("{:.0}%", cfg.denoise_strength * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.denoise_strength = (this.config.denoise_strength - 0.10).clamp(0.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.denoise_strength = (this.config.denoise_strength + 0.10).clamp(0.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "grain",
+                    "Optical Texture",
+                    format!("{:.0}%", cfg.micro_grain * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.micro_grain = (this.config.micro_grain - 0.05).clamp(0.0, 0.6);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.micro_grain = (this.config.micro_grain + 0.05).clamp(0.0, 0.6);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "vignette",
+                    "35mm Vignette",
+                    format!("{:.0}%", cfg.lens_vignette * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.lens_vignette = (this.config.lens_vignette - 0.08).clamp(0.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.lens_vignette = (this.config.lens_vignette + 0.08).clamp(0.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(
+                            div()
+                                .id("toggle-skin-protect")
+                                .flex_1()
+                                .py_1p5()
+                                .flex()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(if cfg.skin_protection > 0.1 {
+                                    rgb(0x2c3040)
+                                } else {
+                                    rgb(0x20232d)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.skin_protection =
+                                        if this.config.skin_protection > 0.1 { 0.0 } else { 0.85 };
+                                    this.mark_changed();
+                                    cx.notify();
+                                }))
+                                .child(if cfg.skin_protection > 0.1 {
+                                    "Skin Protect: ON"
+                                } else {
+                                    "Skin Protect: OFF"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-4k-loupe")
+                                .flex_1()
+                                .py_1p5()
+                                .flex()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(if cfg.loupe_4k_mode {
+                                    rgb(0xfaa61a)
+                                } else {
+                                    rgb(0x232632)
+                                })
+                                .text_color(if cfg.loupe_4k_mode {
+                                    rgb(0x111216)
+                                } else {
+                                    rgb(0xdbe0e8)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.loupe_4k_mode = !this.config.loupe_4k_mode;
+                                    this.mark_changed();
+                                    cx.notify();
+                                }))
+                                .child("100% 4K Loupe"),
+                        ),
+                );
+        }
+
+        // ================= 3. FRAME GENERATION CARD =================
+        let mut fg_card = card_shell(cfg.frame_gen_enabled).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("fg-header")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.frame_gen_open = !this.frame_gen_open;
+                            cx.notify();
+                        }))
+                        .child(chevron(self.frame_gen_open))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("60 FPS Frame Gen"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("toggle-frame-gen")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .bg(if cfg.frame_gen_enabled {
+                            rgb(0x5865f2)
+                        } else {
+                            rgb(0x262933)
+                        })
+                        .text_color(if cfg.frame_gen_enabled {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0x949ba4)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.frame_gen_enabled = !this.config.frame_gen_enabled;
+                            this.mark_changed();
+                            cx.notify();
+                        }))
+                        .child(if cfg.frame_gen_enabled { "60 FPS" } else { "OFF" }),
+                ),
+        );
+
+        if self.frame_gen_open {
+            fg_card = fg_card
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x949ba4))
+                        .child(format!(
+                            "Optical Flow Pyramid ({:.0} → {:.0} FPS, +{:.1}ms)",
+                            self.metrics.source_fps,
+                            self.metrics.output_fps,
+                            self.metrics.frame_gen_latency_ms
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(rgb(0x949ba4)).child("Anti-Ghosting"))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1p5()
+                                .text_xs()
+                                .child(motion_chip("Relaxed", 0.7, cfg.motion_sensitivity, cx))
+                                .child(motion_chip("Balanced", 1.0, cfg.motion_sensitivity, cx))
+                                .child(motion_chip("Strict", 1.4, cfg.motion_sensitivity, cx)),
+                        ),
+                );
+        }
+
+        // ================= 4. COLOR GRADING & CAMERA CARD =================
+        let mut color_card = card_shell(cfg.color_grading_enabled).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("color-header")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.color_camera_open = !this.color_camera_open;
+                            cx.notify();
+                        }))
+                        .child(chevron(self.color_camera_open))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Color & Camera"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("toggle-color-grade")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .bg(if cfg.color_grading_enabled {
+                            rgb(0x5865f2)
+                        } else {
+                            rgb(0x262933)
+                        })
+                        .text_color(if cfg.color_grading_enabled {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0x949ba4)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.color_grading_enabled = !this.config.color_grading_enabled;
+                            this.mark_changed();
+                            cx.notify();
+                        }))
+                        .child(if cfg.color_grading_enabled { "ON" } else { "OFF" }),
+                ),
+        );
+
+        if self.color_camera_open {
+            color_card = color_card
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .text_xs()
+                        .child(preset_chip(ColorPreset::Natural, cfg.color_preset, cx))
+                        .child(preset_chip(ColorPreset::StudioWarm, cfg.color_preset, cx))
+                        .child(preset_chip(ColorPreset::CinemaTeal, cfg.color_preset, cx))
+                        .child(preset_chip(ColorPreset::CrispClean, cfg.color_preset, cx))
+                        .child(preset_chip(ColorPreset::MoodyNoir, cfg.color_preset, cx)),
+                )
+                .child(stepper_row(
+                    "ev",
+                    "Exposure",
+                    format!("{:+.2} EV", cfg.exposure_ev),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.exposure_ev = (this.config.exposure_ev - 0.10).clamp(-2.0, 2.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.exposure_ev = (this.config.exposure_ev + 0.10).clamp(-2.0, 2.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "contrast",
+                    "Contrast",
+                    format!("{:+.0}%", cfg.contrast * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.contrast = (this.config.contrast - 0.08).clamp(-0.6, 0.8);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.contrast = (this.config.contrast + 0.08).clamp(-0.6, 0.8);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "highlights",
+                    "Highlights",
+                    format!("{:+.0}%", cfg.highlights * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.highlights = (this.config.highlights - 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.highlights = (this.config.highlights + 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "shadows",
+                    "Shadows",
+                    format!("{:+.0}%", cfg.shadows * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.shadows = (this.config.shadows - 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.shadows = (this.config.shadows + 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "temp",
+                    "White Balance",
+                    format!("{:+.0}", cfg.temperature * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.temperature = (this.config.temperature - 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.temperature = (this.config.temperature + 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "tint",
+                    "Tint (G/M)",
+                    format!("{:+.0}", cfg.tint * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.tint = (this.config.tint - 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.tint = (this.config.tint + 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "vibrance",
+                    "Vibrance",
+                    format!("{:+.0}%", cfg.vibrance * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.vibrance = (this.config.vibrance - 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.vibrance = (this.config.vibrance + 0.10).clamp(-1.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "clarity",
+                    "Lens Clarity",
+                    format!("{:.0}%", cfg.clarity * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.clarity = (this.config.clarity - 0.08).clamp(0.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.clarity = (this.config.clarity + 0.08).clamp(0.0, 1.0);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(
+                            div()
+                                .id("cycle-lut-btn")
+                                .flex_1()
+                                .px_2()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(if self.active_lut_idx.is_some() {
+                                    rgb(0x3c4373)
+                                } else {
+                                    rgb(0x232632)
+                                })
+                                .hover(|s| s.bg(rgb(0x323748)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cycle_lut();
+                                    cx.notify();
+                                }))
+                                .child(format!("3D LUT: {}", lut_label)),
+                        )
+                        .child(
+                            div()
+                                .id("reset-color-btn")
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded_md()
+                                .bg(rgb(0x20232d))
+                                .hover(|s| s.bg(rgb(0x2c3040)))
+                                .text_color(rgb(0x949ba4))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_color_grade();
+                                    cx.notify();
+                                }))
+                                .child("Reset"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1p5()
+                        .text_xs()
+                        .child(
+                            div()
+                                .id("toggle-hw-ae")
+                                .flex_1()
+                                .py_1()
+                                .flex()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(if cfg.lock_hw_exposure {
+                                    rgb(0x3c4373)
+                                } else {
+                                    rgb(0x20232d)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.lock_hw_exposure = !this.config.lock_hw_exposure;
+                                    cx.notify();
+                                }))
+                                .child(if cfg.lock_hw_exposure {
+                                    "HW Exposure: Locked"
+                                } else {
+                                    "HW Exposure: Auto"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("toggle-hw-wb")
+                                .flex_1()
+                                .py_1()
+                                .flex()
+                                .justify_center()
+                                .rounded_md()
+                                .bg(if cfg.lock_hw_white_balance {
+                                    rgb(0x3c4373)
+                                } else {
+                                    rgb(0x20232d)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.lock_hw_white_balance =
+                                        !this.config.lock_hw_white_balance;
+                                    cx.notify();
+                                }))
+                                .child(if cfg.lock_hw_white_balance {
+                                    "HW WB: Locked"
+                                } else {
+                                    "HW WB: Auto"
+                                }),
+                        ),
+                );
+        }
+
+        // ================= 5. EYE CONTACT CARD =================
+        let mut eye_card = card_shell(cfg.eye_contact_enabled).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("eye-dropdown-header")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.eye_contact_open = !this.eye_contact_open;
+                            cx.notify();
+                        }))
+                        .child(chevron(self.eye_contact_open))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Eye Contact"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("toggle-eye-contact")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .bg(if cfg.eye_contact_enabled {
+                            rgb(0x5865f2)
+                        } else {
+                            rgb(0x262933)
+                        })
+                        .text_color(if cfg.eye_contact_enabled {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0x949ba4)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.eye_contact_enabled = !this.config.eye_contact_enabled;
+                            this.mark_changed();
+                            cx.notify();
+                        }))
+                        .child(if cfg.eye_contact_enabled { "ON" } else { "OFF" }),
+                ),
+        );
 
         if self.eye_contact_open {
             eye_card = eye_card
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_xs().text_color(rgb(0x949ba4)).child("Engine"))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1p5()
-                                .text_xs()
-                                .child(engine_chip(
-                                    "Neural CoreML",
-                                    EyeContactEngine::NeuralDeepWarp,
-                                    engine,
-                                    cx,
-                                ))
-                                .child(engine_chip(
-                                    "Rigid Iris",
-                                    EyeContactEngine::RigidIris,
-                                    engine,
-                                    cx,
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_xs().text_color(rgb(0x949ba4)).child("Strength"))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1p5()
-                                .text_xs()
-                                .child(strength_chip("Subtle", 0.65, strength, cx))
-                                .child(strength_chip("Natural", 1.0, strength, cx))
-                                .child(strength_chip("Strong", 1.35, strength, cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .text_xs()
-                        .child(
-                            div()
-                                .id("lift-down")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x232632))
-                                .hover(|s| s.bg(rgb(0x2c3040)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.eye_vertical_lift =
-                                        (this.config.eye_vertical_lift - 0.03).clamp(-0.10, 0.35);
-                                    cx.notify();
-                                }))
-                                .child("−"),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(0xb5bac1))
-                                .child(format!("Vertical Lift {:+.0}%", lift * 100.0)),
-                        )
-                        .child(
-                            div()
-                                .id("lift-up")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x232632))
-                                .hover(|s| s.bg(rgb(0x2c3040)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.eye_vertical_lift =
-                                        (this.config.eye_vertical_lift + 0.03).clamp(-0.10, 0.35);
-                                    cx.notify();
-                                }))
-                                .child("+"),
-                        ),
+                        .child(engine_chip("Neural CoreML", EyeContactEngine::NeuralDeepWarp, cfg.eye_contact_engine, cx))
+                        .child(engine_chip("Rigid Iris", EyeContactEngine::RigidIris, cfg.eye_contact_engine, cx)),
                 )
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_1p5()
                         .text_xs()
-                        .child(
-                            div()
-                                .id("bias-left")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x232632))
-                                .hover(|s| s.bg(rgb(0x2c3040)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.eye_horizontal_bias =
-                                        (this.config.eye_horizontal_bias - 0.03).clamp(-0.30, 0.30);
-                                    cx.notify();
-                                }))
-                                .child("◀"),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(0xb5bac1))
-                                .child(format!("Horiz Bias {:+.0}%", h_bias * 100.0)),
-                        )
-                        .child(
-                            div()
-                                .id("bias-right")
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x232632))
-                                .hover(|s| s.bg(rgb(0x2c3040)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.eye_horizontal_bias =
-                                        (this.config.eye_horizontal_bias + 0.03).clamp(-0.30, 0.30);
-                                    cx.notify();
-                                }))
-                                .child("▶"),
-                        ),
+                        .child(strength_chip("Subtle", 0.65, cfg.eye_contact_strength, cx))
+                        .child(strength_chip("Natural", 1.0, cfg.eye_contact_strength, cx))
+                        .child(strength_chip("Strong", 1.35, cfg.eye_contact_strength, cx)),
                 )
+                .child(stepper_row(
+                    "lift",
+                    "Vertical Lift",
+                    format!("{:+.0}%", cfg.eye_vertical_lift * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.eye_vertical_lift = (this.config.eye_vertical_lift - 0.03).clamp(-0.10, 0.35);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.eye_vertical_lift = (this.config.eye_vertical_lift + 0.03).clamp(-0.10, 0.35);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
+                .child(stepper_row(
+                    "bias",
+                    "Horiz Bias",
+                    format!("{:+.0}%", cfg.eye_horizontal_bias * 100.0),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.eye_horizontal_bias = (this.config.eye_horizontal_bias - 0.03).clamp(-0.30, 0.30);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _, _, cx| {
+                        this.config.eye_horizontal_bias = (this.config.eye_horizontal_bias + 0.03).clamp(-0.30, 0.30);
+                        this.mark_changed();
+                        cx.notify();
+                    }),
+                ))
                 .child(
                     div()
                         .flex()
@@ -731,8 +1569,8 @@ impl Render for PresenceApp {
                                 .rounded_md()
                                 .bg(rgb(0x20232d))
                                 .hover(|s| s.bg(rgb(0x2c3040)))
-                                .cursor_pointer()
                                 .text_color(rgb(0x949ba4))
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.reset_calibration();
                                     cx.notify();
@@ -742,95 +1580,80 @@ impl Render for PresenceApp {
                 );
         }
 
-        // Build Face Tracking Collapsible Card
-        let mut face_card = div()
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_2p5()
-            .rounded_lg()
-            .bg(rgb(0x13151a))
-            .border_1()
-            .border_color(if track_on { rgb(0x3c4373) } else { rgb(0x262933) })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("face-dropdown-header")
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.face_tracking_open = !this.face_tracking_open;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x949ba4))
-                                    .child(if self.face_tracking_open { "▾" } else { "▸" }),
-                            )
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Face Tracking")),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-face-tracking")
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .bg(if track_on { rgb(0x5865f2) } else { rgb(0x262933) })
-                            .text_color(if track_on { rgb(0xffffff) } else { rgb(0x949ba4) })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.config.face_tracking_enabled =
-                                    !this.config.face_tracking_enabled;
-                                cx.notify();
-                            }))
-                            .child(if track_on { "ON" } else { "OFF" }),
-                    ),
-            );
+        // ================= 6. FACE TRACKING GIMBAL CARD =================
+        let mut face_card = card_shell(cfg.face_tracking_enabled).child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .id("face-dropdown-header")
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.face_tracking_open = !this.face_tracking_open;
+                            cx.notify();
+                        }))
+                        .child(chevron(self.face_tracking_open))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Face Tracking"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("toggle-face-tracking")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .bg(if cfg.face_tracking_enabled {
+                            rgb(0x5865f2)
+                        } else {
+                            rgb(0x262933)
+                        })
+                        .text_color(if cfg.face_tracking_enabled {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(0x949ba4)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.config.face_tracking_enabled = !this.config.face_tracking_enabled;
+                            this.mark_changed();
+                            cx.notify();
+                        }))
+                        .child(if cfg.face_tracking_enabled { "ON" } else { "OFF" }),
+                ),
+        );
 
         if self.face_tracking_open {
             face_card = face_card
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_xs().text_color(rgb(0x949ba4)).child("Framing"))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1p5()
-                                .text_xs()
-                                .child(framing_chip("Tight", FramingPreset::Tight, framing, cx))
-                                .child(framing_chip("Studio", FramingPreset::Studio, framing, cx))
-                                .child(framing_chip("Wide", FramingPreset::Wide, framing, cx)),
-                        ),
+                        .gap_1p5()
+                        .text_xs()
+                        .child(framing_chip("Tight", FramingPreset::Tight, cfg.framing_preset, cx))
+                        .child(framing_chip("Studio", FramingPreset::Studio, cfg.framing_preset, cx))
+                        .child(framing_chip("Wide", FramingPreset::Wide, cfg.framing_preset, cx)),
                 )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_xs().text_color(rgb(0x949ba4)).child("Gimbal Speed"))
-                        .child(
-                            div()
-                                .flex()
-                                .gap_1p5()
-                                .text_xs()
-                                .child(speed_chip("Snappy", 0.42, smoothing, cx))
-                                .child(speed_chip("Balanced", 0.72, smoothing, cx))
-                                .child(speed_chip("Smooth", 0.88, smoothing, cx)),
-                        ),
+                        .gap_1p5()
+                        .text_xs()
+                        .child(speed_chip("Snappy", 0.42, cfg.auto_frame_smoothing, cx))
+                        .child(speed_chip("Balanced", 0.72, cfg.auto_frame_smoothing, cx))
+                        .child(speed_chip("Smooth", 0.88, cfg.auto_frame_smoothing, cx)),
                 )
                 .child(
                     div()
@@ -842,63 +1665,54 @@ impl Render for PresenceApp {
                         .py_1p5()
                         .rounded_md()
                         .text_xs()
-                        .bg(if horizon_on { rgb(0x2c3040) } else { rgb(0x20232d) })
+                        .bg(if cfg.auto_level_horizon {
+                            rgb(0x2c3040)
+                        } else {
+                            rgb(0x20232d)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.config.auto_level_horizon = !this.config.auto_level_horizon;
+                            this.mark_changed();
                             cx.notify();
                         }))
                         .child("Auto-Level Horizon")
-                        .child(if horizon_on { "ON" } else { "OFF" }),
+                        .child(if cfg.auto_level_horizon { "ON" } else { "OFF" }),
                 );
         }
 
-        // Build Camera & Output Collapsible Card
-        let mut output_card = div()
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_2()
-            .rounded_lg()
-            .bg(rgb(0x13151a))
-            .border_1()
-            .border_color(rgb(0x262933))
-            .child(
-                div()
-                    .id("output-dropdown-header")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.camera_output_open = !this.camera_output_open;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x949ba4))
-                                    .child(if self.camera_output_open { "▾" } else { "▸" }),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Camera & Output"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x6d7480))
-                            .child(if mirror_cam { "Mirrored" } else { "Normal" }),
-                    ),
-            );
+        // ================= 7. CAMERA & BROADCAST OUTPUT CARD =================
+        let mut output_card = card_shell(false).child(
+            div()
+                .id("output-dropdown-header")
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.camera_output_open = !this.camera_output_open;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(chevron(self.camera_output_open))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Output & Tools"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x6d7480))
+                        .child(if cfg.mirror_camera { "Mirrored" } else { "Normal" }),
+                ),
+        );
 
         if self.camera_output_open {
             output_card = output_card
@@ -912,26 +1726,24 @@ impl Render for PresenceApp {
                         .py_1p5()
                         .rounded_md()
                         .text_xs()
-                        .bg(if mirror_cam { rgb(0x5865f2) } else { rgb(0x20232d) })
+                        .bg(if cfg.mirror_camera {
+                            rgb(0x5865f2)
+                        } else {
+                            rgb(0x20232d)
+                        })
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.config.mirror_camera = !this.config.mirror_camera;
+                            this.mark_changed();
                             cx.notify();
                         }))
                         .child("Mirror Camera Output")
-                        .child(if mirror_cam { "ON" } else { "OFF" }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0x6d7480))
-                        .child("Mirrors the outgoing camera feed for Zoom/Discord/OBS so preview matches broadcast."),
+                        .child(if cfg.mirror_camera { "ON" } else { "OFF" }),
                 )
                 .child(
                     div()
                         .flex()
                         .gap_1p5()
-                        .pt_1()
                         .text_xs()
                         .child(
                             div()
@@ -941,10 +1753,15 @@ impl Render for PresenceApp {
                                 .flex()
                                 .justify_center()
                                 .rounded_md()
-                                .bg(if compare_on { rgb(0x3ba55c) } else { rgb(0x232632) })
+                                .bg(if cfg.show_before_after {
+                                    rgb(0x3ba55c)
+                                } else {
+                                    rgb(0x232632)
+                                })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.config.show_before_after = !this.config.show_before_after;
+                                    this.mark_changed();
                                     cx.notify();
                                 }))
                                 .child("Split Screen"),
@@ -957,17 +1774,41 @@ impl Render for PresenceApp {
                                 .flex()
                                 .justify_center()
                                 .rounded_md()
-                                .bg(if hud_on { rgb(0x3c4373) } else { rgb(0x232632) })
+                                .bg(if cfg.show_tracking_hud {
+                                    rgb(0x3c4373)
+                                } else {
+                                    rgb(0x232632)
+                                })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.config.show_tracking_hud = !this.config.show_tracking_hud;
+                                    this.mark_changed();
                                     cx.notify();
                                 }))
                                 .child("Tracking HUD"),
                         ),
+                )
+                .child(
+                    div()
+                        .id("snap-4k-photo")
+                        .py_1p5()
+                        .flex()
+                        .justify_center()
+                        .rounded_md()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(rgb(0x2a5438))
+                        .hover(|s| s.bg(rgb(0x356946)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.snap_full_res_photo();
+                            cx.notify();
+                        }))
+                        .child(format!("Snap {} Photo (PNG)", cfg.upscale_resolution.label())),
                 );
         }
 
+        // ================= ROOT LAYOUT =================
         div()
             .flex()
             .flex_col()
@@ -1012,6 +1853,26 @@ impl Render for PresenceApp {
                                         cx.notify();
                                     }))
                                     .child(format!("Camera: {}", camera_label)),
+                            )
+                            .child(
+                                div()
+                                    .id("topbar-split-btn")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_md()
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .bg(if cfg.show_before_after {
+                                        rgb(0x3ba55c)
+                                    } else {
+                                        rgb(0x232632)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.show_before_after = !this.config.show_before_after;
+                                        this.mark_changed();
+                                        cx.notify();
+                                    }))
+                                    .child("Before / After"),
                             ),
                     )
                     // Live Latency Monitor HUD
@@ -1033,15 +1894,17 @@ impl Render for PresenceApp {
                                         rgb(0xfaa61a)
                                     })
                                     .child(format!(
-                                        "{:.0} FPS • {:.1} ms",
-                                        self.metrics.fps, self.metrics.total_ms
+                                        "{:.0}→{:.0} FPS • {:.1} ms",
+                                        self.metrics.source_fps,
+                                        self.metrics.output_fps,
+                                        self.metrics.total_ms
                                     )),
                             )
                             .child(div().text_color(rgb(0x949ba4)).child(format!(
-                                "Vision {:.1}ms | Gaze {:.1}ms | Gimbal {:.1}ms",
-                                self.metrics.vision_ms,
-                                self.metrics.gaze_ms,
-                                self.metrics.render_ms
+                                "GPU {:.1}ms | Flow {:.1}ms | Gaze {:.1}ms",
+                                self.metrics.gpu_render_ms,
+                                self.metrics.flow_ms,
+                                self.metrics.gaze_ms
                             ))),
                     ),
             )
@@ -1053,7 +1916,7 @@ impl Render for PresenceApp {
                     .p_5()
                     .gap_5()
                     .overflow_hidden()
-                    // Live video preview stage (exact broadcast output)
+                    // Live video preview stage
                     .child(
                         div()
                             .flex()
@@ -1071,9 +1934,9 @@ impl Render for PresenceApp {
                             .id("control-rail")
                             .flex()
                             .flex_col()
-                            .w(px(308.0))
+                            .w(px(320.0))
                             .p_3p5()
-                            .gap_2p5()
+                            .gap_2()
                             .overflow_y_scroll()
                             .rounded_xl()
                             .bg(rgb(0x181a20))
@@ -1093,15 +1956,18 @@ impl Render for PresenceApp {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(0x949ba4))
-                                    .child("STUDIO EFFECTS"),
+                                    .child("STUDIO PIPELINE"),
                             )
+                            .child(upscale_card)
+                            .child(fg_card)
+                            .child(color_card)
                             .child(eye_card)
                             .child(face_card)
                             .child(output_card)
-                            // Telemetry Footer
+                            // Hardware Telemetry Footer
                             .child(
                                 div()
-                                    .mt_auto()
+                                    .mt_2()
                                     .p_2p5()
                                     .rounded_lg()
                                     .bg(rgb(0x13151a))
@@ -1119,14 +1985,10 @@ impl Render for PresenceApp {
                                             } else {
                                                 rgb(0x949ba4)
                                             })
-                                            .child(if self.last_face.face_detected {
-                                                format!(
-                                                    "● Locked • {}",
-                                                    self.telemetry.neural_backend
-                                                )
-                                            } else {
-                                                "○ Searching for face…".to_string()
-                                            }),
+                                            .child(format!(
+                                                "{} • {}",
+                                                gpu_name, self.telemetry.neural_backend
+                                            )),
                                     )
                                     .child(div().text_color(rgb(0x949ba4)).child(format!(
                                         "Gaze V {:+.1}° H {:+.1}° • Zoom {:.2}x",
@@ -1138,6 +2000,154 @@ impl Render for PresenceApp {
                     ),
             )
     }
+}
+
+fn card_shell(active: bool) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .p_3()
+        .gap_2()
+        .rounded_lg()
+        .bg(rgb(0x13151a))
+        .border_1()
+        .border_color(if active { rgb(0x3c4373) } else { rgb(0x262933) })
+}
+
+fn chevron(open: bool) -> Div {
+    div()
+        .text_xs()
+        .text_color(rgb(0x949ba4))
+        .child(if open { "▾" } else { "▸" })
+}
+
+fn stepper_row(
+    id_prefix: &'static str,
+    label: &'static str,
+    value_text: String,
+    on_dec: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_inc: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .child(div().text_color(rgb(0xb5bac1)).child(label))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id((id_prefix, 0usize))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(0x232632))
+                        .hover(|s| s.bg(rgb(0x2c3040)))
+                        .cursor_pointer()
+                        .on_click(on_dec)
+                        .child("−"),
+                )
+                .child(
+                    div()
+                        .w(px(56.0))
+                        .flex()
+                        .justify_center()
+                        .text_color(rgb(0xdbe0e8))
+                        .child(value_text),
+                )
+                .child(
+                    div()
+                        .id((id_prefix, 1usize))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(rgb(0x232632))
+                        .hover(|s| s.bg(rgb(0x2c3040)))
+                        .cursor_pointer()
+                        .on_click(on_inc)
+                        .child("+"),
+                ),
+        )
+}
+
+fn res_chip(
+    label: &'static str,
+    target: UpscaleResolution,
+    current: UpscaleResolution,
+    cx: &mut Context<PresenceApp>,
+) -> impl IntoElement {
+    let active = target == current;
+    div()
+        .id(label)
+        .flex_1()
+        .py_1()
+        .flex()
+        .justify_center()
+        .rounded_md()
+        .bg(if active { rgb(0x5865f2) } else { rgb(0x20232d) })
+        .text_color(if active { rgb(0xffffff) } else { rgb(0x949ba4) })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.config.upscale_resolution = target;
+            this.mark_changed();
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn motion_chip(
+    label: &'static str,
+    val: f32,
+    current: f32,
+    cx: &mut Context<PresenceApp>,
+) -> impl IntoElement {
+    let active = (current - val).abs() < 0.12;
+    div()
+        .id(label)
+        .flex_1()
+        .py_1()
+        .flex()
+        .justify_center()
+        .rounded_md()
+        .bg(if active { rgb(0x3c4373) } else { rgb(0x20232d) })
+        .text_color(if active { rgb(0xffffff) } else { rgb(0x949ba4) })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.config.motion_sensitivity = val;
+            this.mark_changed();
+            cx.notify();
+        }))
+        .child(label)
+}
+
+fn preset_chip(
+    target: ColorPreset,
+    current: ColorPreset,
+    cx: &mut Context<PresenceApp>,
+) -> impl IntoElement {
+    let active = target == current;
+    let label = target.label();
+    div()
+        .id(label)
+        .flex_1()
+        .py_1()
+        .flex()
+        .justify_center()
+        .rounded_md()
+        .bg(if active { rgb(0x5865f2) } else { rgb(0x20232d) })
+        .text_color(if active { rgb(0xffffff) } else { rgb(0x949ba4) })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.config.color_preset = target;
+            this.mark_changed();
+            cx.notify();
+        }))
+        .child(label)
 }
 
 fn engine_chip(
@@ -1159,6 +2169,7 @@ fn engine_chip(
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.config.eye_contact_engine = target;
+            this.mark_changed();
             cx.notify();
         }))
         .child(label)
@@ -1183,6 +2194,7 @@ fn strength_chip(
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.config.eye_contact_strength = val;
+            this.mark_changed();
             cx.notify();
         }))
         .child(label)
@@ -1207,6 +2219,7 @@ fn framing_chip(
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.config.framing_preset = target;
+            this.mark_changed();
             cx.notify();
         }))
         .child(label)
@@ -1231,6 +2244,7 @@ fn speed_chip(
         .cursor_pointer()
         .on_click(cx.listener(move |this, _, _, cx| {
             this.config.auto_frame_smoothing = val;
+            this.mark_changed();
             cx.notify();
         }))
         .child(label)
@@ -1240,7 +2254,7 @@ fn main() {
     tracing_subscriber::fmt::init();
 
     Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

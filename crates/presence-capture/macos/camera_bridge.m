@@ -40,8 +40,11 @@ typedef struct {
     uint32_t height;
     uint64_t frame_seq;
     float capture_ms;
+    float source_fps;
     PresenceFaceData face;
     int32_t permission_status; // 0 = not determined, 1 = authorized, 2 = denied/restricted
+    bool hw_exposure_supported;
+    bool hw_wb_lock_supported;
 } PresenceFrameHeader;
 
 typedef struct {
@@ -61,6 +64,7 @@ static double now_ms(void) {
 
 @interface PresenceCaptureController : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
 @property (nonatomic, strong) AVCaptureSession *session;
+@property (nonatomic, strong) AVCaptureDevice *activeDevice;
 @property (nonatomic, strong) dispatch_queue_t captureQueue;
 @property (nonatomic, strong) dispatch_queue_t visionQueue;
 @property (nonatomic, strong) NSLock *frameLock;
@@ -68,6 +72,8 @@ static double now_ms(void) {
 @property (nonatomic, assign) PresenceFrameHeader latestHeader;
 @property (nonatomic, assign) PresenceFaceData latestFace;
 @property (nonatomic, assign) BOOL visionBusy;
+@property (nonatomic, assign) double lastSampleMs;
+@property (nonatomic, assign) float smoothedSourceFps;
 @property (nonatomic, copy) NSString *pendingDeviceId;
 @end
 
@@ -83,6 +89,8 @@ static double now_ms(void) {
         memset(&_latestHeader, 0, sizeof(_latestHeader));
         memset(&_latestFace, 0, sizeof(_latestFace));
         _visionBusy = NO;
+        _lastSampleMs = 0.0;
+        _smoothedSourceFps = 30.0f;
     }
     return self;
 }
@@ -142,6 +150,7 @@ static double now_ms(void) {
         if (self.session) {
             [self.session stopRunning];
             self.session = nil;
+            self.activeDevice = nil;
         }
 
         NSArray<AVCaptureDevice *> *devices = [self discoverDevices];
@@ -169,9 +178,15 @@ static double now_ms(void) {
 
         AVCaptureSession *session = [[AVCaptureSession alloc] init];
         [session beginConfiguration];
-        if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
+        // Prefer highest native resolution (1080p -> 720p) for maximum optical detail before 4K upscaling
+        if ([session canSetSessionPreset:AVCaptureSessionPreset1920x1080]) {
+            session.sessionPreset = AVCaptureSessionPreset1920x1080;
+        } else if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
             session.sessionPreset = AVCaptureSessionPreset1280x720;
+        } else if ([session canSetSessionPreset:AVCaptureSessionPresetHigh]) {
+            session.sessionPreset = AVCaptureSessionPresetHigh;
         }
+
         if ([session canAddInput:input]) {
             [session addInput:input];
         }
@@ -187,7 +202,44 @@ static double now_ms(void) {
         }
         [session commitConfiguration];
         [session startRunning];
+
         self.session = session;
+        self.activeDevice = chosen;
+        self.lastSampleMs = 0.0;
+
+        bool expSupported = [chosen isExposureModeSupported:AVCaptureExposureModeLocked];
+        bool wbSupported = [chosen isWhiteBalanceModeSupported:AVCaptureWhiteBalanceModeLocked];
+        [self.frameLock lock];
+        PresenceFrameHeader h = self.latestHeader;
+        h.hw_exposure_supported = expSupported;
+        h.hw_wb_lock_supported = wbSupported;
+        self.latestHeader = h;
+        [self.frameLock unlock];
+    });
+}
+
+- (void)applyHardwareControlsLockExposure:(BOOL)lockExp lockWhiteBalance:(BOOL)lockWb {
+    dispatch_async(self.captureQueue, ^{
+        AVCaptureDevice *dev = self.activeDevice;
+        if (!dev) return;
+        NSError *err = nil;
+        if (![dev lockForConfiguration:&err]) return;
+
+        AVCaptureExposureMode desiredExp = lockExp
+            ? AVCaptureExposureModeLocked
+            : AVCaptureExposureModeContinuousAutoExposure;
+        if ([dev isExposureModeSupported:desiredExp]) {
+            dev.exposureMode = desiredExp;
+        }
+
+        AVCaptureWhiteBalanceMode desiredWb = lockWb
+            ? AVCaptureWhiteBalanceModeLocked
+            : AVCaptureWhiteBalanceModeContinuousAutoWhiteBalance;
+        if ([dev isWhiteBalanceModeSupported:desiredWb]) {
+            dev.whiteBalanceMode = desiredWb;
+        }
+
+        [dev unlockForConfiguration];
     });
 }
 
@@ -196,6 +248,7 @@ static double now_ms(void) {
         if (self.session) {
             [self.session stopRunning];
             self.session = nil;
+            self.activeDevice = nil;
         }
     });
 }
@@ -239,6 +292,15 @@ static bool extract_pupil(VNFaceLandmarkRegion2D *pupilRegion,
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
        fromConnection:(AVCaptureConnection *)connection {
     double t0 = now_ms();
+    if (self.lastSampleMs > 0.0) {
+        double dtMs = t0 - self.lastSampleMs;
+        if (dtMs > 4.0 && dtMs < 500.0) {
+            float instFps = (float)(1000.0 / dtMs);
+            self.smoothedSourceFps = self.smoothedSourceFps * 0.85f + instFps * 0.15f;
+        }
+    }
+    self.lastSampleMs = t0;
+
     CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imageBuffer) return;
 
@@ -271,7 +333,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             fd.ai_ms = (float)(now_ms() - aiStart);
 
             if (!err && request.results.count > 0) {
-                // Pick the largest (primary) face
                 VNFaceObservation *obs = request.results.firstObject;
                 CGFloat bestArea = obs.boundingBox.size.width * obs.boundingBox.size.height;
                 for (VNFaceObservation *cand in request.results) {
@@ -335,6 +396,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         h.height = (uint32_t)height;
         h.frame_seq += 1;
         h.capture_ms = (float)(now_ms() - t0);
+        h.source_fps = self.smoothedSourceFps;
         h.face = self.latestFace;
         h.permission_status = 1;
         self.latestHeader = h;
@@ -385,6 +447,12 @@ void presence_camera_start(const char *device_id) {
 void presence_camera_stop(void) {
     @autoreleasepool {
         [shared_controller() stop];
+    }
+}
+
+void presence_camera_set_hardware(bool lock_exposure, bool lock_wb) {
+    @autoreleasepool {
+        [shared_controller() applyHardwareControlsLockExposure:lock_exposure lockWhiteBalance:lock_wb];
     }
 }
 
