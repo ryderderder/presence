@@ -35,6 +35,10 @@ if [ -d "$ROOT_DIR/assets/backgrounds" ]; then
     cp -f "$ROOT_DIR/assets/backgrounds/"* "$APP_DIR/Contents/Resources/backgrounds/" 2>/dev/null || true
 fi
 
+if [ -f "$ROOT_DIR/assets/AppIcon.icns" ]; then
+    cp -f "$ROOT_DIR/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
+
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -52,6 +56,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <string>0.4.0</string>
     <key>CFBundleExecutable</key>
     <string>Presence</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
