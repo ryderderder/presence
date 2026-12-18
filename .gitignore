@@ -1,0 +1,7 @@
+/target
+/models
+/Presence.app
+.DS_Store
+*.onnx
+*.mlpackage
+*.mlmodelc

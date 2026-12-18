@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/presence-app",
+    "crates/presence-capture",
+    "crates/presence-ai",
+    "crates/presence-pipeline",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+gpui = { version = "0.2", features = ["runtime_shaders"] }
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+cc = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+serde = { version = "1", features = ["derive"] }
+
+[profile.dev.package.presence-ai]
+opt-level = 3

@@ -1,0 +1,10 @@
+[package]
+name = "presence-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+presence-pipeline = { path = "../presence-pipeline" }
+serde.workspace = true
+thiserror.workspace = true

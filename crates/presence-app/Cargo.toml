@@ -1,0 +1,15 @@
+[package]
+name = "presence-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+image.workspace = true
+smallvec.workspace = true
+presence-ai = { path = "../presence-ai" }
+presence-capture = { path = "../presence-capture" }
+presence-pipeline = { path = "../presence-pipeline" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
