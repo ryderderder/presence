@@ -1,4 +1,5 @@
 mod broadcast;
+mod icons;
 mod media;
 #[cfg(test)]
 mod qa_suite;
@@ -9,6 +10,7 @@ mod worker;
 use broadcast::{BroadcastFeedHandle, BroadcastFeedWindow};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use icons::{icon, PresenceAssets};
 use image::{Frame, RgbaImage};
 use media::BackgroundMediaManager;
 use presence_ai::{
@@ -17,13 +19,13 @@ use presence_ai::{
 };
 use presence_capture::{
     pick_avatar_vrm_file, pick_background_media_file, pick_lut_cube_file,
-    pick_reference_photo_file, CameraDevice, CameraPermission, HardwareVideoRecorder,
-    MacCaptureSession, MacMenuBar,
+    pick_reference_photo_file, segment_person_ane, CameraDevice, CameraPermission,
+    HardwareVideoRecorder, MacCaptureSession, MacMenuBar,
 };
 use presence_gpu::{lut::CubeLut3D, MetalStudioEngine, MetalStudioParams};
 use presence_pipeline::{
-    AvatarMode, BackgroundMode, BackgroundRemovalStyle, ColorPreset, FramingPreset,
-    LatencyMetrics, ProfileStore, StudioConfig, UpscaleResolution,
+    AvatarMode, BackgroundMode, ColorPreset, CreativeFilter, HairColorPreset, LatencyMetrics,
+    ProfileStore, StudioConfig, UpscaleResolution, WardrobePreset,
 };
 use smallvec::smallvec;
 use std::path::{Path, PathBuf};
@@ -31,8 +33,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 use ui::{
-    dock_pill, feature_body, feature_card, feature_header, section_label, segmented_item,
-    segmented_track, studio_slider, theme, toggle_switch,
+    dock_action, hairline_divider, inspector_tab, subtle_button, theme, toolbar_icon_btn,
 };
 use worker::StudioWorker;
 
@@ -40,19 +41,12 @@ const PREVIEW_W: u32 = 1280;
 const PREVIEW_H: u32 = 720;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OpenSection {
-    None,
-    Background,
-    Upscaling,
-    FrameGen,
-    ColorCamera,
-    Lighting,
-    Grooming,
-    StyleFilters,
-    Vtuber,
-    EyeContact,
-    FaceTracking,
-    OverlaysPip,
+pub(crate) enum StudioTab {
+    Scene,
+    Light,
+    Camera,
+    Look,
+    Creative,
 }
 
 pub(crate) struct PresenceApp {
@@ -89,9 +83,11 @@ pub(crate) struct PresenceApp {
     pub(crate) active_lut_idx: Option<usize>,
     pub(crate) last_nonzero_bg_mode: BackgroundMode,
 
+    pub(crate) active_tab: StudioTab,
     pub(crate) profiles_open: bool,
-    pub(crate) open_section: OpenSection,
+    pub(crate) perf_open: bool,
     pub(crate) status_toast: Option<(String, Instant)>,
+    pub(crate) static_preview_mode: bool,
 }
 
 impl PresenceApp {
@@ -135,9 +131,6 @@ impl PresenceApp {
             {
                 engine.upload_background_media(&bgra, w, h);
             }
-            if config.bg_media_path.is_none() {
-                config.bg_media_path = Some(path.to_string_lossy().into_owned());
-            }
         }
 
         // Restore saved reference look or custom VRM if configured
@@ -165,8 +158,80 @@ impl PresenceApp {
             engine.set_lower_third(&config.lower_third_name, &config.lower_third_title);
         }
 
+        // Optional visual-inspection overrides (strictly opt-in via environment variables)
+        let active_tab = match std::env::var("PRESENCE_INITIAL_TAB")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "light" => StudioTab::Light,
+            "camera" => StudioTab::Camera,
+            "look" => StudioTab::Look,
+            "creative" => StudioTab::Creative,
+            _ => StudioTab::Scene,
+        };
+        let open_pop = std::env::var("PRESENCE_OPEN_POPOVER")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let profiles_open = open_pop == "profiles";
+        let perf_open = open_pop == "perf";
+
+        match std::env::var("PRESENCE_BG_MODE")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "blur" => config.bg_mode = BackgroundMode::Blur,
+            "remove" => config.bg_mode = BackgroundMode::Remove,
+            "replace" => config.bg_mode = BackgroundMode::Replace,
+            _ => {}
+        }
+        if std::env::var("PRESENCE_SPLIT").as_deref() == Ok("1") {
+            config.show_before_after = true;
+        }
+
+        let mut metrics = LatencyMetrics::default();
+        let mut telemetry = ProcessTelemetry {
+            gimbal_zoom: 1.0,
+            ..Default::default()
+        };
+        let mut src_w = 1280u32;
+        let mut src_h = 720u32;
+        let mut needs_rerender = false;
+        let mut static_preview_mode = false;
+        let mut last_face = FaceTrackingResult::default();
+
+        if let Ok(preview_path) = std::env::var("PRESENCE_PREVIEW_IMAGE")
+            && let Ok(img_dyn) = image::open(&preview_path)
+            && let Some(engine) = &mut gpu
+        {
+            let resized = img_dyn
+                .resize_exact(PREVIEW_W, PREVIEW_H, image::imageops::FilterType::Lanczos3)
+                .to_rgba8();
+            let mut bgra = resized.into_raw();
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            if let Some((mw, mh, mask_alpha)) = segment_person_ane(&bgra, PREVIEW_W, PREVIEW_H, true) {
+                engine.push_person_mask(&mask_alpha, mw, mh);
+            }
+            let _ = engine.push_source_frame(&bgra, None, &bgra, PREVIEW_W, PREVIEW_H, false);
+            src_w = PREVIEW_W;
+            src_h = PREVIEW_H;
+            metrics.src_width = 1920;
+            metrics.src_height = 1080;
+            metrics.source_fps = 30.0;
+            metrics.output_fps = 60.0;
+            metrics.gpu_render_ms = 3.8;
+            metrics.total_ms = 18.4;
+            telemetry.ai_wall_ms = 14.6;
+            last_face.face_detected = true;
+            needs_rerender = true;
+            static_preview_mode = true;
+        }
+
         let worker = StudioWorker::start(first_id, config.clone());
-        let neural_backend = worker.neural_backend();
+        telemetry.neural_backend = worker.neural_backend();
 
         let last_nonzero_bg_mode = if config.bg_mode != BackgroundMode::Off {
             config.bg_mode
@@ -194,12 +259,8 @@ impl PresenceApp {
         Self {
             profiles,
             config,
-            metrics: LatencyMetrics::default(),
-            telemetry: ProcessTelemetry {
-                neural_backend,
-                gimbal_zoom: 1.0,
-                ..Default::default()
-            },
+            metrics,
+            telemetry,
             devices,
             active_device_idx: 0,
             worker,
@@ -207,7 +268,7 @@ impl PresenceApp {
             gpu,
             bg_media,
             current_image: None,
-            last_face: FaceTrackingResult::default(),
+            last_face,
             last_face_geom: StudioFaceGeometry::default(),
             ref_look_stats,
             ref_look_name,
@@ -221,25 +282,19 @@ impl PresenceApp {
             last_tick_instant: Instant::now(),
             last_depth_focus: 0.72,
             source_period_s: 1.0 / 30.0,
-            src_w: 1280,
-            src_h: 720,
-            needs_rerender: false,
+            src_w,
+            src_h,
+            needs_rerender,
             calibrated: false,
             available_luts,
             active_lut_idx,
             last_nonzero_bg_mode,
-            profiles_open: false,
-            open_section: OpenSection::Background,
+            active_tab,
+            profiles_open,
+            perf_open,
             status_toast: None,
+            static_preview_mode,
         }
-    }
-
-    pub(crate) fn toggle_section(&mut self, section: OpenSection) {
-        self.open_section = if self.open_section == section {
-            OpenSection::None
-        } else {
-            section
-        };
     }
 
     pub(crate) fn set_toast(&mut self, msg: impl Into<String>) {
@@ -269,7 +324,7 @@ impl PresenceApp {
                         self.config.reference_look_strength = 0.72;
                     }
                     self.mark_changed();
-                    self.set_toast(format!("Best-Day Look matched: {}", name));
+                    self.set_toast(format!("Matched look: {name}"));
                 }
                 Err(e) => self.set_toast(e),
             }
@@ -282,7 +337,7 @@ impl PresenceApp {
         self.config.reference_photo_path = None;
         self.config.reference_look_strength = 0.0;
         self.mark_changed();
-        self.set_toast("Cleared reference photo look");
+        self.set_toast("Cleared reference look");
     }
 
     pub(crate) fn import_custom_vrm(&mut self) {
@@ -303,9 +358,9 @@ impl PresenceApp {
                         self.config.custom_vrm_path = Some(path.to_string_lossy().into_owned());
                         self.config.avatar_mode = AvatarMode::CustomVrm;
                         self.mark_changed();
-                        self.set_toast(format!("Loaded 3D VRM Avatar: {}", name));
+                        self.set_toast(format!("Loaded avatar: {name}"));
                     } else {
-                        self.set_toast("Failed to upload VRM mesh to Metal GPU");
+                        self.set_toast("Failed to upload avatar mesh");
                     }
                 }
                 Err(e) => self.set_toast(e),
@@ -328,23 +383,23 @@ impl PresenceApp {
                         self.active_lut_idx =
                             self.available_luts.iter().position(|p| p == &path);
                         self.mark_changed();
-                        self.set_toast(format!("Imported 3D LUT: {}", title));
+                        self.set_toast(format!("Loaded LUT: {title}"));
                     }
                 }
-                Err(e) => self.set_toast(format!("LUT error: {}", e)),
+                Err(e) => self.set_toast(format!("LUT error: {e}")),
             }
         }
     }
 
     pub(crate) fn toggle_step_away(&mut self) {
         if !self.step_away_active && !self.worker.loop_buffer_ready() {
-            self.set_toast("Capturing natural loop buffer (wait 1 sec)…");
+            self.set_toast("Capturing natural loop buffer (1 sec)…");
             return;
         }
         self.step_away_active = !self.step_away_active;
         self.worker.set_step_away(self.step_away_active);
         if self.step_away_active {
-            self.set_toast("Step-Away Loop active — safe to step away");
+            self.set_toast("Step-Away loop active");
         } else {
             self.set_toast("Returned to live camera");
         }
@@ -358,9 +413,9 @@ impl PresenceApp {
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("recording.mp4");
-                    self.set_toast(format!("Saved Movies/Presence/{}", fname));
+                    self.set_toast(format!("Saved Movies/Presence/{fname}"));
                 }
-                Err(e) => self.set_toast(format!("Recording error: {}", e)),
+                Err(e) => self.set_toast(format!("Recording error: {e}")),
             }
             return;
         }
@@ -371,12 +426,12 @@ impl PresenceApp {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = dir.join(format!("Presence_60FPS_{}.mp4", secs));
+        let path = dir.join(format!("Presence_60FPS_{secs}.mp4"));
         let fps = if self.config.frame_gen_enabled { 60 } else { 30 };
         match HardwareVideoRecorder::start(path, PREVIEW_W, PREVIEW_H, fps) {
             Ok(rec) => {
                 self.recorder = Some(rec);
-                self.set_toast("Recording 60 FPS hardware H.264 MP4…");
+                self.set_toast("Recording 60 fps H.264 MP4");
             }
             Err(e) => self.set_toast(e),
         }
@@ -389,7 +444,7 @@ impl PresenceApp {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Presence Clean Broadcast Output".into()),
+                    title: Some("Presence Clean Output".into()),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
@@ -397,14 +452,14 @@ impl PresenceApp {
             },
             |_, cx| cx.new(|cx| BroadcastFeedWindow::new(feed, cx)),
         );
-        self.set_toast("Opened Clean Broadcast Feed (select in OBS / Discord / Zoom)");
+        self.set_toast("Clean broadcast window opened");
     }
 
     fn is_dirty(&self) -> bool {
         self.profiles.active_profile().config != self.config
     }
 
-    fn set_bg_mode(&mut self, mode: BackgroundMode) {
+    pub(crate) fn set_bg_mode(&mut self, mode: BackgroundMode) {
         self.config.bg_mode = mode;
         if mode != BackgroundMode::Off {
             self.last_nonzero_bg_mode = mode;
@@ -424,7 +479,7 @@ impl PresenceApp {
         self.mark_changed();
     }
 
-    fn select_bg_media(&mut self, path: &Path) {
+    pub(crate) fn select_bg_media(&mut self, path: &Path) {
         match self.bg_media.load_media(path) {
             Ok(initial) => {
                 if let Some((w, h, bgra)) = initial
@@ -437,13 +492,13 @@ impl PresenceApp {
                 self.last_nonzero_bg_mode = BackgroundMode::Replace;
                 self.mark_changed();
                 let label = self.bg_media.active_label();
-                self.set_toast(format!("Background: {}", label));
+                self.set_toast(format!("Backdrop: {label}"));
             }
             Err(e) => self.set_toast(e),
         }
     }
 
-    fn import_bg_media(&mut self) {
+    pub(crate) fn import_bg_media(&mut self) {
         if let Some(chosen) = pick_background_media_file() {
             match self.bg_media.import_file(&chosen) {
                 Ok((dest_path, initial)) => {
@@ -457,7 +512,7 @@ impl PresenceApp {
                     self.last_nonzero_bg_mode = BackgroundMode::Replace;
                     self.mark_changed();
                     let label = self.bg_media.active_label();
-                    self.set_toast(format!("Imported \"{}\"", label));
+                    self.set_toast(format!("Imported \"{label}\""));
                 }
                 Err(e) => self.set_toast(e),
             }
@@ -485,7 +540,7 @@ impl PresenceApp {
             self.profiles_open = false;
             self.mark_changed();
             let name = self.profiles.active_profile().name.clone();
-            self.set_toast(format!("Loaded \"{}\"", name));
+            self.set_toast(format!("Loaded \"{name}\""));
         }
     }
 
@@ -508,10 +563,10 @@ impl PresenceApp {
         }
     }
 
-    fn cycle_lut(&mut self) {
+    pub(crate) fn cycle_lut(&mut self) {
         self.available_luts = discover_lut_files();
         if self.available_luts.is_empty() {
-            self.set_toast("Drop .cube LUTs in ~/Library/Application Support/Presence/LUTs");
+            self.set_toast("Drop .cube LUTs in Application Support/Presence/LUTs");
             return;
         }
         let next_idx = match self.active_lut_idx {
@@ -531,10 +586,10 @@ impl PresenceApp {
                             self.active_lut_idx = Some(idx);
                             self.config.lut_path = Some(path.to_string_lossy().into_owned());
                             self.needs_rerender = true;
-                            self.set_toast(format!("LUT: {}", title));
+                            self.set_toast(format!("LUT: {title}"));
                         }
                     }
-                    Err(e) => self.set_toast(format!("LUT error: {}", e)),
+                    Err(e) => self.set_toast(format!("LUT error: {e}")),
                 }
             }
             None => {
@@ -552,13 +607,15 @@ impl PresenceApp {
     fn save_active_profile(&mut self) {
         self.profiles.update_active_config(self.config.clone());
         let name = self.profiles.active_profile().name.clone();
-        self.set_toast(format!("Saved \"{}\"", name));
+        self.profiles_open = false;
+        self.set_toast(format!("Saved \"{name}\""));
     }
 
     fn save_new_profile(&mut self) {
         let idx = self.profiles.save_as_new(self.config.clone());
         let name = self.profiles.profiles[idx].name.clone();
-        self.set_toast(format!("Created \"{}\"", name));
+        self.profiles_open = false;
+        self.set_toast(format!("Created \"{name}\""));
     }
 
     fn delete_active_profile(&mut self) {
@@ -567,7 +624,7 @@ impl PresenceApp {
             self.config = self.profiles.active_profile().config.clone();
             self.sync_lut_from_config();
             self.needs_rerender = true;
-            self.set_toast(format!("Deleted \"{}\"", old_name));
+            self.set_toast(format!("Deleted \"{old_name}\""));
         }
     }
 
@@ -580,10 +637,10 @@ impl PresenceApp {
         let id = self.devices[self.active_device_idx].id.clone();
         self.worker.switch_camera(Some(id));
         let name = self.devices[self.active_device_idx].name.clone();
-        self.set_toast(format!("Switched to {}", name));
+        self.set_toast(format!("Camera: {name}"));
     }
 
-    fn calibrate_camera_gaze(&mut self) {
+    pub(crate) fn calibrate_camera_gaze(&mut self) {
         if let Some([ox, oy]) = self.worker.current_eye_offset_norm() {
             self.config.eye_horizontal_bias = ox.clamp(-0.30, 0.30);
             self.config.eye_vertical_lift = (-oy).clamp(-0.20, 0.32);
@@ -593,15 +650,15 @@ impl PresenceApp {
         }
     }
 
-    fn reset_calibration(&mut self) {
+    pub(crate) fn reset_calibration(&mut self) {
         self.config.eye_horizontal_bias = 0.0;
         self.config.eye_vertical_lift = 0.14;
         self.calibrated = false;
         self.mark_changed();
-        self.set_toast("Reset eye calibration");
+        self.set_toast("Reset lens calibration");
     }
 
-    fn reset_color_grade(&mut self) {
+    pub(crate) fn reset_color_grade(&mut self) {
         self.config.color_preset = ColorPreset::Natural;
         self.config.exposure_ev = 0.0;
         self.config.contrast = 0.0;
@@ -631,7 +688,7 @@ impl PresenceApp {
             .upscale_resolution
             .dimensions(self.src_w, self.src_h);
         let Some((w, h, mut bgra)) = gpu.read_full_resolution_bgra(out_w, out_h) else {
-            self.set_toast("Waiting for first frame…");
+            self.set_toast("Waiting for camera frame…");
             return;
         };
         for px in bgra.chunks_exact_mut(4) {
@@ -648,10 +705,10 @@ impl PresenceApp {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let tag = self.config.upscale_resolution.label().replace(' ', "_");
-        let path = dir.join(format!("Presence_{}_{}x{}_{}.png", tag, w, h, secs));
+        let path = dir.join(format!("Presence_{tag}_{w}x{h}_{secs}.png"));
         match img_buf.save(&path) {
-            Ok(()) => self.set_toast(format!("Saved {}×{} PNG to Pictures/Presence", w, h)),
-            Err(e) => self.set_toast(format!("Save failed: {}", e)),
+            Ok(()) => self.set_toast(format!("Saved {w}×{h} PNG")),
+            Err(e) => self.set_toast(format!("Save failed: {e}")),
         }
     }
 
@@ -689,20 +746,18 @@ impl PresenceApp {
         if self.last_menubar_sync.elapsed() > Duration::from_secs(1) {
             self.last_menubar_sync = now;
             let state = if self.recorder.is_some() {
-                "Recording MP4"
+                "Recording"
             } else if self.step_away_active {
-                "Step-Away Loop"
+                "Step-Away"
             } else {
                 "Live Studio"
             };
             MacMenuBar::set_status(&format!(
-                "Presence · {} · {:.0} FPS",
-                state,
+                "Presence · {state} · {:.0} fps",
                 self.metrics.output_fps.max(self.metrics.source_fps)
             ));
         }
 
-        // Advance webcam-aligned teleprompter scroll smoothly when playing
         if self.config.teleprompter_enabled && self.config.teleprompter_playing {
             self.teleprompter_scroll += tick_dt * (18.0 + self.config.teleprompter_speed * 68.0);
         }
@@ -723,7 +778,9 @@ impl PresenceApp {
         }
 
         let mut got_new_camera_frame = false;
-        if let Some(packet) = self.worker.take_latest_packet() {
+        if !self.static_preview_mode
+            && let Some(packet) = self.worker.take_latest_packet()
+        {
             got_new_camera_frame = true;
             self.src_w = packet.width;
             self.src_h = packet.height;
@@ -779,7 +836,7 @@ impl PresenceApp {
         let should_render = has_gpu_frame
             && (got_new_camera_frame
                 || bg_media_updated
-                || self.config.frame_gen_enabled
+                || (!self.static_preview_mode && self.config.frame_gen_enabled)
                 || self.config.avatar_mode != AvatarMode::Off
                 || self.needs_rerender);
 
@@ -793,7 +850,7 @@ impl PresenceApp {
             .update(&self.last_face, &self.config, tick_dt);
         self.telemetry.gimbal_zoom = gimbal.zoom;
 
-        let (interp_alpha, fg_latency_ms) = if self.config.frame_gen_enabled {
+        let (interp_alpha, fg_latency_ms) = if self.config.frame_gen_enabled && !self.static_preview_mode {
             let elapsed = self
                 .last_source_arrival
                 .map(|t| now.duration_since(t).as_secs_f32())
@@ -839,7 +896,7 @@ impl PresenceApp {
             interp_alpha,
             motion_sensitivity: self.config.motion_sensitivity,
             denoise_strength: self.config.denoise_strength,
-            frame_gen_active: u32::from(self.config.frame_gen_enabled),
+            frame_gen_active: u32::from(self.config.frame_gen_enabled && !self.static_preview_mode),
             has_vt_mid: 0,
             upscale_sharpness: self.config.upscale_sharpness,
             skin_protection: self.config.skin_protection,
@@ -952,30 +1009,30 @@ impl PresenceApp {
         if let Some(gpu) = &mut self.gpu {
             let (preview_bgra, gpu_render_ms) = gpu.render_preview(gpu_params);
 
-            // Feed hardware VideoToolbox H.264 MP4 recorder directly when recording!
             if let Some(rec) = &mut self.recorder {
                 rec.append_bgra(&preview_bgra, PREVIEW_W, PREVIEW_H);
             }
 
-            if let Some(prev_out) = self.last_output_instant {
-                let dt_out = now.duration_since(prev_out).as_secs_f32();
-                if dt_out > 0.001 {
-                    let inst = 1.0 / dt_out;
-                    self.metrics.output_fps = if self.metrics.output_fps == 0.0 {
-                        inst
-                    } else {
-                        self.metrics.output_fps * 0.85 + inst * 0.15
-                    };
+            if !self.static_preview_mode {
+                if let Some(prev_out) = self.last_output_instant {
+                    let dt_out = now.duration_since(prev_out).as_secs_f32();
+                    if dt_out > 0.001 {
+                        let inst = 1.0 / dt_out;
+                        self.metrics.output_fps = if self.metrics.output_fps == 0.0 {
+                            inst
+                        } else {
+                            self.metrics.output_fps * 0.85 + inst * 0.15
+                        };
+                    }
                 }
+                self.last_output_instant = Some(now);
+                self.metrics.gpu_render_ms = gpu_render_ms;
+                self.metrics.frame_gen_latency_ms = fg_latency_ms;
+                self.metrics.total_ms = self.metrics.capture_ms
+                    + self.telemetry.ai_wall_ms
+                    + gpu_render_ms
+                    + fg_latency_ms;
             }
-            self.last_output_instant = Some(now);
-
-            self.metrics.gpu_render_ms = gpu_render_ms;
-            self.metrics.frame_gen_latency_ms = fg_latency_ms;
-            self.metrics.total_ms = self.metrics.capture_ms
-                + self.telemetry.ai_wall_ms
-                + gpu_render_ms
-                + fg_latency_ms;
 
             if let Some(rgba) = RgbaImage::from_raw(PREVIEW_W, PREVIEW_H, preview_bgra) {
                 let render_img = Arc::new(RenderImage::new(smallvec![Frame::new(rgba)]));
@@ -1036,11 +1093,47 @@ fn discover_lut_files() -> Vec<PathBuf> {
     found
 }
 
+fn metric_row(label: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .py(px(2.5))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(theme::text_secondary())
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_primary())
+                .child(value),
+        )
+}
+
+fn engine_chip(label: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(8.0))
+        .py(px(3.5))
+        .rounded(px(6.0))
+        .bg(theme::bg_surface())
+        .border_1()
+        .border_color(theme::hairline())
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text_secondary())
+        .child(label.into())
+}
+
 impl Render for PresenceApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.poll_and_render(window, cx);
 
         let cfg = self.config.clone();
+        let streaming = self.current_image.is_some();
         let budget_ok = self.metrics.within_live_budget();
         let dirty = self.is_dirty();
         let active_profile_name = self.profiles.active_profile().name.clone();
@@ -1058,8 +1151,9 @@ impl Render for PresenceApp {
             .get(self.active_device_idx)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "Default Camera".to_string());
-        let short_camera = if camera_label.len() > 22 {
-            format!("{}…", &camera_label[..21])
+        let short_camera = if camera_label.chars().count() > 20 {
+            let head: String = camera_label.chars().take(19).collect();
+            format!("{head}…")
         } else {
             camera_label.clone()
         };
@@ -1069,24 +1163,26 @@ impl Render for PresenceApp {
             .as_ref()
             .map(|g| g.device_name.clone())
             .unwrap_or_else(|| "Apple Silicon".to_string());
-        let lut_label = self
-            .gpu
-            .as_ref()
-            .and_then(|g| g.active_lut_name.clone())
-            .unwrap_or_else(|| "None".to_string());
+        let metalfx_on = self.gpu.as_ref().is_some_and(|g| g.metalfx_active());
+        let vt_ml_on = self.worker.vt_ml_supported();
 
-        let bg_assets: Vec<(usize, String, &'static str, PathBuf, bool)> = self
-            .bg_media
-            .assets
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                let is_active = self.bg_media.active_path.as_ref() == Some(&a.path);
-                (i, a.name.clone(), a.kind.badge(), a.path.clone(), is_active)
-            })
-            .collect();
+        // Active indicator dots on the 5 top studio tabs
+        let scene_active = cfg.bg_mode != BackgroundMode::Off
+            || cfg.lower_third_enabled
+            || cfg.pip_enabled
+            || cfg.teleprompter_enabled;
+        let light_active = cfg.relight_enabled || cfg.color_grading_enabled;
+        let camera_active = cfg.eye_contact_enabled
+            || cfg.face_tracking_enabled
+            || cfg.frame_gen_enabled
+            || cfg.upscale_resolution != UpscaleResolution::Native;
+        let look_active = cfg.grooming_enabled
+            || cfg.hair_style != HairColorPreset::Original
+            || cfg.wardrobe_style != WardrobePreset::Original;
+        let creative_active =
+            cfg.creative_filter != CreativeFilter::None || cfg.avatar_mode != AvatarMode::Off;
 
-        // ================= HERO VIDEO VIEWFINDER =================
+        // ================= HERO CINEMA VIEWFINDER =================
         let viewfinder = if let Some(image) = self.current_image.clone() {
             let mut stage = div()
                 .relative()
@@ -1097,51 +1193,45 @@ impl Render for PresenceApp {
                 .overflow_hidden()
                 .child(img(image).size_full().object_fit(ObjectFit::Contain));
 
-            // Split-Screen Badges
+            // Split Compare Frosted Badges (Monochrome Cinema Palette)
             if cfg.show_before_after {
                 stage = stage
                     .child(
                         div()
                             .absolute()
-                            .top_4()
-                            .left_4()
-                            .px_3()
+                            .top(px(14.0))
+                            .left(px(14.0))
+                            .px(px(11.0))
                             .py(px(5.0))
                             .rounded_full()
-                            .bg(theme::glass_badge())
+                            .bg(theme::bg_floating())
                             .border_1()
-                            .border_color(rgb(0x2f3445))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .border_color(theme::hairline_strong())
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(theme::text_secondary())
-                            .child("ORIGINAL"),
+                            .child("Original"),
                     )
                     .child(
                         div()
                             .absolute()
-                            .top_4()
-                            .right_4()
-                            .px_3()
+                            .top(px(14.0))
+                            .right(px(14.0))
+                            .px(px(11.0))
                             .py(px(5.0))
                             .rounded_full()
-                            .bg(rgba(0x5e6ad2e0))
-                            .border_1()
-                            .border_color(rgb(0x838ef0))
-                            .text_xs()
+                            .bg(theme::primary_fill())
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xffffff))
-                            .child(format!("PRESENCE · {}", cfg.upscale_resolution.label())),
+                            .text_color(theme::primary_ink())
+                            .child(format!("Presence · {}", cfg.upscale_resolution.label())),
                     );
             }
 
-            // Webcam-Aligned Teleprompter HUD (pinned top-center below webcam lens — NEVER recorded/broadcast!)
+            // Webcam-Aligned Teleprompter HUD
             if cfg.teleprompter_enabled {
                 let words: Vec<&str> = cfg.teleprompter_script.split_whitespace().collect();
-                let chunk_sz = 12usize;
-                let lines: Vec<String> = words
-                    .chunks(chunk_sz)
-                    .map(|c| c.join(" "))
-                    .collect();
+                let lines: Vec<String> = words.chunks(12).map(|c| c.join(" ")).collect();
                 let line_idx = if lines.is_empty() {
                     0
                 } else {
@@ -1156,34 +1246,34 @@ impl Render for PresenceApp {
                 stage = stage.child(
                     div()
                         .absolute()
-                        .top_3()
+                        .top(px(14.0))
                         .left_0()
                         .right_0()
                         .flex()
                         .justify_center()
                         .child(
                             div()
-                                .w(px(540.0))
-                                .px_4()
-                                .py_2p5()
-                                .rounded_xl()
-                                .bg(rgba(0x090b10d8))
+                                .w(px(520.0))
+                                .px(px(18.0))
+                                .py(px(12.0))
+                                .rounded(px(12.0))
+                                .bg(theme::bg_floating())
                                 .border_1()
-                                .border_color(rgb(0x2c334a))
+                                .border_color(theme::hairline_strong())
                                 .flex()
                                 .flex_col()
-                                .gap_1p5()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .text_size(px(cfg.teleprompter_font_size))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(0xf4f6fc))
+                                        .text_color(theme::text_primary())
                                         .child(cur_line),
                                 )
                                 .child(
                                     div()
                                         .text_size(px((cfg.teleprompter_font_size - 3.0).max(12.0)))
-                                        .text_color(rgb(0x8891a8))
+                                        .text_color(theme::text_muted())
                                         .child(next_line),
                                 )
                                 .child(
@@ -1191,27 +1281,26 @@ impl Render for PresenceApp {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .pt_1()
-                                        .text_xs()
+                                        .pt(px(4.0))
                                         .child(
                                             div()
                                                 .flex()
-                                                .gap_1p5()
-                                                .child(dock_pill(
+                                                .gap(px(6.0))
+                                                .child(subtle_button(
                                                     "tp-play",
+                                                    None,
                                                     if cfg.teleprompter_playing { "Pause" } else { "Play" },
                                                     cfg.teleprompter_playing,
-                                                    false,
                                                     cx.listener(|this, _, _, cx| {
                                                         this.config.teleprompter_playing =
                                                             !this.config.teleprompter_playing;
                                                         cx.notify();
                                                     }),
                                                 ))
-                                                .child(dock_pill(
+                                                .child(subtle_button(
                                                     "tp-reset",
+                                                    Some("reset"),
                                                     "Restart",
-                                                    false,
                                                     false,
                                                     cx.listener(|this, _, _, cx| {
                                                         this.teleprompter_scroll = 0.0;
@@ -1219,10 +1308,10 @@ impl Render for PresenceApp {
                                                     }),
                                                 )),
                                         )
-                                        .child(dock_pill(
+                                        .child(subtle_button(
                                             "tp-close",
+                                            Some("x"),
                                             "Hide",
-                                            false,
                                             false,
                                             cx.listener(|this, _, _, cx| {
                                                 this.config.teleprompter_enabled = false;
@@ -1234,93 +1323,122 @@ impl Render for PresenceApp {
                 );
             }
 
-            // Step-Away Loop Banner & Live Hardware MP4 Recording Indicator
+            // Step-Away Indicator
             if self.step_away_active {
                 stage = stage.child(
                     div()
                         .absolute()
-                        .top_4()
-                        .left_4()
-                        .when(cfg.show_before_after, |d| d.top(px(46.0)))
-                        .px_3()
+                        .top(if cfg.show_before_after { px(48.0) } else { px(14.0) })
+                        .left(px(14.0))
+                        .px(px(11.0))
                         .py(px(5.0))
                         .rounded_full()
                         .bg(theme::amber())
-                        .text_xs()
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x090a0e))
-                        .child("STEP-AWAY LOOP ACTIVE"),
+                        .text_color(theme::primary_ink())
+                        .child("Step-Away Loop"),
                 );
             }
+
+            // Live Recording Timer Pill
             if let Some(rec) = &self.recorder {
                 let secs = rec.elapsed_secs() as u64;
                 stage = stage.child(
                     div()
                         .absolute()
-                        .top_4()
-                        .right_4()
-                        .when(cfg.show_before_after, |d| d.top(px(46.0)))
+                        .top(if cfg.show_before_after { px(48.0) } else { px(14.0) })
+                        .right(px(14.0))
                         .flex()
                         .items_center()
-                        .gap_1p5()
-                        .px_3()
+                        .gap(px(6.0))
+                        .px(px(11.0))
                         .py(px(5.0))
                         .rounded_full()
-                        .bg(rgba(0x9b1c1ce8))
+                        .bg(theme::bg_floating())
                         .border_1()
-                        .border_color(rgb(0xf05252))
-                        .text_xs()
+                        .border_color(rgba(0xef444466))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xffffff))
-                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(rgb(0xff8080)))
+                        .text_color(theme::text_primary())
+                        .child(
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded_full()
+                                .bg(theme::crimson()),
+                        )
                         .child(format!("REC {:02}:{:02}", secs / 60, secs % 60)),
                 );
             }
 
-            // 100% 4K Pixel Loupe Banner
+            // 100% 4K Pixel Loupe Pill
             if cfg.loupe_4k_mode {
                 stage = stage.child(
                     div()
                         .absolute()
-                        .top_4()
-                        .left_1_2()
-                        .px_3()
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(theme::amber())
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x090a0e))
-                        .child("100% 4K PIXEL LOUPE"),
+                        .top(px(14.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(11.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(theme::bg_floating())
+                                .border_1()
+                                .border_color(theme::hairline_strong())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::amber())
+                                .child("100% 4K Pixel Loupe"),
+                        ),
                 );
             }
 
-            // Subtle Status Toast (top center or bottom right)
+            // Subtle Frosted Status Toast
             if let Some((msg, _)) = &self.status_toast {
                 stage = stage.child(
                     div()
                         .absolute()
-                        .top_4()
-                        .right_4()
-                        .when(cfg.show_before_after, |d| d.top(px(48.0)))
-                        .px_3()
-                        .py(px(6.0))
-                        .rounded_lg()
-                        .bg(rgba(0x162b22ee))
-                        .border_1()
-                        .border_color(rgb(0x2ebd78))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(0xd8f8e8))
-                        .child(msg.clone()),
+                        .top(if cfg.show_before_after { px(50.0) } else { px(14.0) })
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .px(px(13.0))
+                                .py(px(6.0))
+                                .rounded_full()
+                                .bg(theme::bg_floating())
+                                .border_1()
+                                .border_color(theme::hairline_strong())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text_primary())
+                                .child(
+                                    div()
+                                        .w(px(5.5))
+                                        .h(px(5.5))
+                                        .rounded_full()
+                                        .bg(theme::live_green()),
+                                )
+                                .child(msg.clone()),
+                        ),
                 );
             }
 
-            // Floating Cinema Action Dock (centered along the bottom of the viewfinder)
+            // Floating Frosted Cinema Action Dock
             stage = stage.child(
                 div()
                     .absolute()
-                    .bottom_5()
+                    .bottom(px(18.0))
                     .left_0()
                     .right_0()
                     .flex()
@@ -1329,26 +1447,16 @@ impl Render for PresenceApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(2.0))
                             .p(px(5.0))
                             .rounded_full()
-                            .bg(theme::glass_dock())
+                            .bg(theme::bg_floating())
                             .border_1()
-                            .border_color(rgb(0x282d3e))
-                            .child(dock_pill(
-                                "dock-camera",
-                                short_camera,
-                                false,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.cycle_camera();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(0x262b3b)))
-                            .child(dock_pill(
+                            .border_color(theme::hairline_strong())
+                            .child(dock_action(
                                 "dock-split",
-                                "Split",
+                                "split",
+                                "Compare",
                                 cfg.show_before_after,
                                 false,
                                 cx.listener(|this, _, _, cx| {
@@ -1357,19 +1465,9 @@ impl Render for PresenceApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(dock_pill(
-                                "dock-loupe",
-                                "4K Loupe",
-                                cfg.loupe_4k_mode,
-                                true,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.loupe_4k_mode = !this.config.loupe_4k_mode;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(dock_pill(
+                            .child(dock_action(
                                 "dock-mirror",
+                                "flip",
                                 "Mirror",
                                 cfg.mirror_camera,
                                 false,
@@ -1379,8 +1477,21 @@ impl Render for PresenceApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(dock_pill(
+                            .child(dock_action(
+                                "dock-loupe",
+                                "zoom",
+                                "Loupe",
+                                cfg.loupe_4k_mode,
+                                true,
+                                cx.listener(|this, _, _, cx| {
+                                    this.config.loupe_4k_mode = !this.config.loupe_4k_mode;
+                                    this.mark_changed();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dock_action(
                                 "dock-step-away",
+                                "pause",
                                 if self.step_away_active {
                                     "I'm Back"
                                 } else {
@@ -1393,8 +1504,9 @@ impl Render for PresenceApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(dock_pill(
+                            .child(dock_action(
                                 "dock-prompter",
+                                "prompter",
                                 "Prompter",
                                 cfg.teleprompter_enabled,
                                 false,
@@ -1404,68 +1516,94 @@ impl Render for PresenceApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(rgb(0x262b3b)))
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h(px(16.0))
+                                    .mx(px(5.0))
+                                    .bg(theme::hairline_strong()),
+                            )
                             .child(
                                 div()
                                     .id("dock-rec-mp4")
-                                    .px_3()
+                                    .px(px(11.0))
                                     .py(px(6.0))
                                     .rounded_full()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(if self.recorder.is_some() {
-                                        rgb(0xdc2626)
-                                    } else {
-                                        rgb(0x24161a)
-                                    })
-                                    .hover(|s| s.bg(rgb(0xef4444)))
-                                    .border_1()
-                                    .border_color(if self.recorder.is_some() {
-                                        rgb(0xf87171)
-                                    } else {
-                                        rgb(0x522229)
-                                    })
-                                    .text_color(rgb(0xffffff))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .cursor_pointer()
+                                    .bg(if self.recorder.is_some() {
+                                        theme::crimson()
+                                    } else {
+                                        theme::crimson_soft()
+                                    })
+                                    .hover(|s| s.bg(theme::crimson()))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xffffff))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.toggle_video_recording();
                                         cx.notify();
                                     }))
-                                    .child(if self.recorder.is_some() {
-                                        "■ Stop Rec"
-                                    } else {
-                                        "● Rec"
-                                    }),
+                                    .child(
+                                        div()
+                                            .w(px(6.5))
+                                            .h(px(6.5))
+                                            .rounded(if self.recorder.is_some() {
+                                                px(1.5)
+                                            } else {
+                                                px(4.0)
+                                            })
+                                            .bg(if self.recorder.is_some() {
+                                                rgb(0xffffff)
+                                            } else {
+                                                theme::crimson()
+                                            }),
+                                    )
+                                    .child(if self.recorder.is_some() { "Stop" } else { "Rec" }),
                             )
                             .child(
                                 div()
                                     .id("dock-snap-4k")
-                                    .px_3p5()
+                                    .ml(px(3.0))
+                                    .px(px(12.0))
                                     .py(px(6.0))
                                     .rounded_full()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(rgb(0xeef0f6))
-                                    .hover(|s| s.bg(rgb(0xffffff)))
-                                    .text_color(rgb(0x090a0e))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .cursor_pointer()
+                                    .bg(theme::primary_fill())
+                                    .hover(|s| s.bg(theme::primary_hover()))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::primary_ink())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.snap_full_res_photo();
                                         cx.notify();
                                     }))
-                                    .child(format!("Snap {}", cfg.upscale_resolution.label())),
+                                    .child(icon("shutter", 13.5).text_color(theme::primary_ink()))
+                                    .child("Capture"),
                             ),
                     ),
             );
 
             stage
         } else {
-            let status_msg = match self.worker.permission() {
-                CameraPermission::Denied => {
-                    "Camera access denied. Enable Presence in System Settings → Privacy & Security → Camera."
-                }
-                CameraPermission::NotDetermined => "Requesting macOS camera permission…",
-                CameraPermission::Authorized => "Initializing Apple Silicon camera & Metal pipeline…",
+            let (title, subtitle) = match self.worker.permission() {
+                CameraPermission::Denied => (
+                    "Camera Access Required",
+                    "Allow Presence in System Settings → Privacy & Security → Camera.",
+                ),
+                CameraPermission::NotDetermined => (
+                    "Waiting for Camera Permission",
+                    "Approve the macOS camera prompt to begin your studio preview.",
+                ),
+                CameraPermission::Authorized => (
+                    "Starting Studio Camera",
+                    "Warming up Metal optics and Apple Silicon pipeline…",
+                ),
             };
             div()
                 .size_full()
@@ -1473,104 +1611,55 @@ impl Render for PresenceApp {
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_2()
-                .px_8()
+                .gap(px(12.0))
+                .px(px(32.0))
                 .child(
                     div()
-                        .w(px(10.0))
-                        .h(px(10.0))
+                        .w(px(54.0))
+                        .h(px(54.0))
                         .rounded_full()
-                        .bg(theme::accent()),
+                        .bg(theme::bg_surface())
+                        .border_1()
+                        .border_color(theme::hairline_strong())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon("camera", 22.0).text_color(theme::text_secondary())),
                 )
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(theme::text_secondary())
-                        .child(status_msg),
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme::text_muted())
+                                .child(subtitle),
+                        ),
                 )
         };
 
-        // ================= PROFILE BAR =================
-        let mut profiles_card = feature_card(self.profiles_open, false).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_3()
-                .py(px(9.0))
-                .gap_2()
-                .child(
-                    div()
-                        .id("profiles-dropdown-btn")
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.profiles_open = !this.profiles_open;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_muted())
-                                .child(if self.profiles_open { "▾" } else { "▸" }),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::text_primary())
-                                .child(active_profile_name),
-                        )
-                        .when(dirty, |d| {
-                            d.child(
-                                div()
-                                    .w(px(6.0))
-                                    .h(px(6.0))
-                                    .rounded_full()
-                                    .bg(theme::amber()),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id("profile-save-btn")
-                        .px_2p5()
-                        .py(px(4.0))
-                        .rounded_md()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .bg(if dirty {
-                            theme::success()
-                        } else {
-                            theme::bg_pill()
-                        })
-                        .hover(|s| {
-                            if dirty {
-                                s
-                            } else {
-                                s.bg(theme::bg_pill_hover())
-                            }
-                        })
-                        .text_color(if dirty {
-                            rgb(0x071a10)
-                        } else {
-                            theme::text_secondary()
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_active_profile();
-                            cx.notify();
-                        }))
-                        .child("Save"),
-                ),
-        );
+        // ================= ACTIVE INSPECTOR TAB CONTENT =================
+        let inspector_content = match self.active_tab {
+            StudioTab::Scene => self.render_scene_tab(cx),
+            StudioTab::Light => self.render_light_tab(cx),
+            StudioTab::Camera => self.render_camera_tab(cx),
+            StudioTab::Look => self.render_look_tab(cx),
+            StudioTab::Creative => self.render_creative_tab(cx),
+        };
 
-        if self.profiles_open {
-            let mut body = feature_body();
-            let mut list = div().flex().flex_col().gap(px(3.0));
+        // ================= FLOATING POPOVERS =================
+        let profiles_popover = if self.profiles_open {
+            let mut list = div().flex().flex_col().gap(px(2.0));
             for (idx, name, is_active) in profile_names {
                 list = list.child(
                     div()
@@ -1578,19 +1667,24 @@ impl Render for PresenceApp {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .px_2p5()
-                        .py(px(6.0))
-                        .rounded_md()
-                        .text_xs()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(7.0))
                         .cursor_pointer()
                         .bg(if is_active {
-                            theme::accent_soft()
+                            theme::bg_surface_active()
                         } else {
                             rgba(0x00000000)
                         })
-                        .hover(|s| s.bg(theme::bg_pill_hover()))
+                        .hover(|s| s.bg(theme::bg_surface_hover()))
+                        .text_size(px(12.0))
+                        .font_weight(if is_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
                         .text_color(if is_active {
-                            rgb(0xffffff)
+                            theme::text_primary()
                         } else {
                             theme::text_secondary()
                         })
@@ -1600,1445 +1694,631 @@ impl Render for PresenceApp {
                         }))
                         .child(name)
                         .when(is_active, |d| {
-                            d.child(div().text_color(theme::accent()).child("✓"))
+                            d.child(icon("check", 12.5).text_color(theme::text_primary()))
                         }),
                 );
             }
-            let mut actions = div().flex().gap_1p5().pt_1().text_xs().child(
-                div()
-                    .id("profile-new-btn")
-                    .flex_1()
-                    .py(px(6.0))
-                    .flex()
-                    .justify_center()
-                    .rounded_md()
-                    .bg(theme::bg_pill())
-                    .hover(|s| s.bg(theme::bg_pill_hover()))
-                    .text_color(theme::text_primary())
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
+
+            let mut pop = div()
+                .id("profiles-popover")
+                .absolute()
+                .top(px(52.0))
+                .left(px(174.0))
+                .w(px(240.0))
+                .p(px(10.0))
+                .rounded(px(12.0))
+                .bg(theme::bg_popover())
+                .border_1()
+                .border_color(rgba(0xffffff26))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_secondary())
+                                .child("Studio Looks"),
+                        )
+                        .child(
+                            div()
+                                .id("close-profiles-pop")
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(5.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme::bg_surface_hover()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.profiles_open = false;
+                                    cx.notify();
+                                }))
+                                .child(icon("x", 11.5).text_color(theme::text_muted())),
+                        ),
+                )
+                .child(list)
+                .child(hairline_divider());
+
+            if dirty {
+                pop = pop.child(
+                    div()
+                        .id("profile-save-btn")
+                        .w_full()
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .bg(theme::primary_fill())
+                        .hover(|s| s.bg(theme::primary_hover()))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::primary_ink())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_active_profile();
+                            cx.notify();
+                        }))
+                        .child(icon("check", 12.0).text_color(theme::primary_ink()))
+                        .child("Save Changes"),
+                );
+            }
+
+            let mut footer = div().flex().gap(px(6.0)).child(
+                subtle_button(
+                    "profile-new-btn",
+                    Some("plus"),
+                    "Save as New",
+                    false,
+                    cx.listener(|this, _, _, cx| {
                         this.save_new_profile();
                         cx.notify();
-                    }))
-                    .child("+ Save as New Look"),
+                    }),
+                )
+                .flex_1(),
             );
+
             if !active_is_builtin {
-                actions = actions.child(
+                footer = footer.child(
                     div()
                         .id("profile-delete-btn")
-                        .px_3()
-                        .py(px(6.0))
-                        .rounded_md()
-                        .bg(theme::danger_bg())
-                        .text_color(theme::danger_text())
+                        .px(px(10.0))
+                        .py(px(6.5))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
+                        .bg(theme::danger_bg())
+                        .hover(|s| s.bg(rgba(0xef444434)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.delete_active_profile();
                             cx.notify();
                         }))
-                        .child("Delete"),
+                        .child(icon("trash", 13.0).text_color(theme::danger_text())),
                 );
             }
-            body = body.child(list).child(actions);
-            profiles_card = profiles_card.child(body);
-        }
 
-        // ================= 1. BACKGROUND ACCORDION =================
-        let bg_open = self.open_section == OpenSection::Background;
-        let bg_on = cfg.bg_mode != BackgroundMode::Off;
-        let bg_summary = match cfg.bg_mode {
-            BackgroundMode::Off => "Off".to_string(),
-            BackgroundMode::Blur => format!("DSLR Bokeh · {:.0}%", cfg.bg_blur_strength * 100.0),
-            BackgroundMode::Remove => format!("Remove · {}", cfg.bg_removal_style.label()),
-            BackgroundMode::Replace => format!("Replace · {}", self.bg_media.active_label()),
+            Some(pop.child(footer))
+        } else {
+            None
         };
 
-        let mut bg_card = feature_card(bg_open, bg_on).child(feature_header(
-            "hdr-background",
-            "Background",
-            bg_summary,
-            bg_open,
-            bg_on,
-            cx.listener(|this, _, _, cx| {
-                this.toggle_section(OpenSection::Background);
-                cx.notify();
-            }),
-            toggle_switch(
-                "sw-background",
-                bg_on,
-                cx.listener(|this, _, _, cx| {
-                    if this.config.bg_mode == BackgroundMode::Off {
-                        let prev = this.last_nonzero_bg_mode;
-                        this.set_bg_mode(prev);
-                    } else {
-                        this.set_bg_mode(BackgroundMode::Off);
-                    }
-                    cx.notify();
-                }),
-            ),
-        ));
-
-        if bg_open {
-            let mut body = feature_body().child(
-                segmented_track()
-                    .child(segmented_item(
-                        "bg-off",
-                        "Off",
-                        cfg.bg_mode == BackgroundMode::Off,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_bg_mode(BackgroundMode::Off);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(segmented_item(
-                        "bg-blur",
-                        "Blur",
-                        cfg.bg_mode == BackgroundMode::Blur,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_bg_mode(BackgroundMode::Blur);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(segmented_item(
-                        "bg-rem",
-                        "Remove",
-                        cfg.bg_mode == BackgroundMode::Remove,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_bg_mode(BackgroundMode::Remove);
-                            cx.notify();
-                        }),
-                    ))
-                    .child(segmented_item(
-                        "bg-rep",
-                        "Replace",
-                        cfg.bg_mode == BackgroundMode::Replace,
-                        cx.listener(|this, _, _, cx| {
-                            this.set_bg_mode(BackgroundMode::Replace);
-                            cx.notify();
-                        }),
-                    )),
-            );
-
-            match cfg.bg_mode {
-                BackgroundMode::Blur => {
-                    body = body.child(studio_slider(
-                        "sl-bokeh",
-                        "DSLR Aperture Blur",
-                        format!("{:.0}%", cfg.bg_blur_strength * 100.0),
-                        cfg.bg_blur_strength,
-                        0.05,
-                        1.0,
-                        false,
-                        |v| {
-                            Box::new(cx.listener(move |this, _, _, cx| {
-                                this.config.bg_blur_strength = v;
-                                this.mark_changed();
-                                cx.notify();
-                            }))
-                        },
-                    ));
-                }
-                BackgroundMode::Remove => {
-                    body = body.child(
-                        segmented_track()
-                            .child(segmented_item(
-                                "rem-dark",
-                                "Dark",
-                                cfg.bg_removal_style == BackgroundRemovalStyle::StudioDark,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.bg_removal_style = BackgroundRemovalStyle::StudioDark;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(segmented_item(
-                                "rem-black",
-                                "Black",
-                                cfg.bg_removal_style == BackgroundRemovalStyle::PureBlack,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.bg_removal_style = BackgroundRemovalStyle::PureBlack;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(segmented_item(
-                                "rem-green",
-                                "Green",
-                                cfg.bg_removal_style == BackgroundRemovalStyle::ChromaGreen,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.bg_removal_style = BackgroundRemovalStyle::ChromaGreen;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(segmented_item(
-                                "rem-light",
-                                "Light",
-                                cfg.bg_removal_style == BackgroundRemovalStyle::StudioLight,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.bg_removal_style = BackgroundRemovalStyle::StudioLight;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }),
-                            )),
-                    );
-                }
-                BackgroundMode::Replace => {
-                    body = body.child(
-                        div()
-                            .id("import-bg-media-btn")
-                            .py(px(7.0))
-                            .flex()
-                            .justify_center()
-                            .rounded_lg()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .bg(theme::accent_soft())
-                            .hover(|s| s.bg(theme::accent()))
-                            .border_1()
-                            .border_color(theme::border_active())
-                            .text_color(rgb(0xffffff))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_bg_media();
-                                cx.notify();
-                            }))
-                            .child("+ Import Image, GIF, or Video…"),
-                    );
-
-                    let mut media_list = div().flex().flex_col().gap(px(3.0));
-                    for (idx, name, badge, path, is_active) in bg_assets {
-                        media_list = media_list.child(
-                            div()
-                                .id(("bg-media-item", idx))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px_2p5()
-                                .py(px(6.0))
-                                .rounded_md()
-                                .text_xs()
-                                .cursor_pointer()
-                                .bg(if is_active {
-                                    theme::accent_soft()
-                                } else {
-                                    rgb(0x10131b)
-                                })
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
-                                .text_color(if is_active {
-                                    rgb(0xffffff)
-                                } else {
-                                    theme::text_secondary()
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_bg_media(&path);
-                                    cx.notify();
-                                }))
-                                .child(name)
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_sm()
-                                        .bg(rgb(0x1b1f2c))
-                                        .text_color(theme::text_muted())
-                                        .child(badge),
-                                ),
-                        );
-                    }
-                    body = body.child(media_list).child(studio_slider(
-                        "sl-rep-blur",
-                        "Background Softness",
-                        format!("{:.0}%", cfg.bg_blur_strength * 100.0),
-                        cfg.bg_blur_strength,
-                        0.0,
-                        1.0,
-                        false,
-                        |v| {
-                            Box::new(cx.listener(move |this, _, _, cx| {
-                                this.config.bg_blur_strength = v;
-                                this.mark_changed();
-                                cx.notify();
-                            }))
-                        },
-                    ));
-                }
-                BackgroundMode::Off => {}
+        let perf_popover = if self.perf_open {
+            let mut chips = vec![gpu_name];
+            if metalfx_on {
+                chips.push("MetalFX 4K".to_string());
+            }
+            if vt_ml_on {
+                chips.push("VideoToolbox ML".to_string());
+            }
+            let backend = self.worker.neural_backend();
+            for part in backend.split('·').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                chips.push(part.to_string());
             }
 
-            if bg_on {
-                body = body
-                    .child(studio_slider(
-                        "sl-edge",
-                        "Hair Edge Refine",
-                        format!("{:.0}%", cfg.bg_edge_refine * 100.0),
-                        cfg.bg_edge_refine,
-                        0.0,
-                        1.0,
-                        false,
-                        |v| {
-                            Box::new(cx.listener(move |this, _, _, cx| {
-                                this.config.bg_edge_refine = v;
-                                this.mark_changed();
-                                cx.notify();
-                            }))
-                        },
-                    ))
-                    .child(studio_slider(
-                        "sl-wrap",
-                        "Ambient Light Wrap",
-                        format!("{:.0}%", cfg.bg_light_wrap * 100.0),
-                        cfg.bg_light_wrap,
-                        0.0,
-                        1.0,
-                        false,
-                        |v| {
-                            Box::new(cx.listener(move |this, _, _, cx| {
-                                this.config.bg_light_wrap = v;
-                                this.mark_changed();
-                                cx.notify();
-                            }))
-                        },
-                    ));
+            let mut chip_wrap = div().flex().flex_wrap().gap(px(5.0));
+            for c in chips {
+                chip_wrap = chip_wrap.child(engine_chip(c));
             }
-            bg_card = bg_card.child(body);
-        }
 
-        // ================= 2. 4K UPSCALING ACCORDION =================
-        let up_open = self.open_section == OpenSection::Upscaling;
-        let up_on = cfg.upscale_resolution != UpscaleResolution::Native;
-        let metalfx_on = self.gpu.as_ref().is_some_and(|g| g.metalfx_active());
-        let mut upscale_card = feature_card(up_open, up_on).child(feature_header(
-            "hdr-upscale",
-            "4K Cinema Upscaling",
-            if up_on && metalfx_on {
+            let out_dim = if streaming {
                 format!(
-                    "{} · MetalFX",
+                    "{}×{} ({})",
+                    self.metrics.out_width.max(self.src_w),
+                    self.metrics.out_height.max(self.src_h),
                     cfg.upscale_resolution.label()
                 )
             } else {
-                format!(
-                    "{} · Sharp {:.0}%",
-                    cfg.upscale_resolution.label(),
-                    cfg.upscale_sharpness * 100.0
-                )
-            },
-            up_open,
-            up_on,
-            cx.listener(|this, _, _, cx| {
-                this.toggle_section(OpenSection::Upscaling);
-                cx.notify();
-            }),
-            toggle_switch(
-                "sw-4k",
-                up_on,
-                cx.listener(|this, _, _, cx| {
-                    this.config.upscale_resolution =
-                        if this.config.upscale_resolution == UpscaleResolution::Native {
-                            UpscaleResolution::Uhd4K
-                        } else {
-                            UpscaleResolution::Native
-                        };
-                    this.mark_changed();
-                    cx.notify();
-                }),
-            ),
-        ));
+                cfg.upscale_resolution.label().to_string()
+            };
 
-        if up_open {
-            let body = feature_body()
-                .child(
-                    segmented_track()
-                        .child(segmented_item(
-                            "res-native",
-                            "Native",
-                            cfg.upscale_resolution == UpscaleResolution::Native,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.upscale_resolution = UpscaleResolution::Native;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "res-2k",
-                            "2K QHD",
-                            cfg.upscale_resolution == UpscaleResolution::Qhd2K,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.upscale_resolution = UpscaleResolution::Qhd2K;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "res-4k",
-                            "4K UHD",
-                            cfg.upscale_resolution == UpscaleResolution::Uhd4K,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.upscale_resolution = UpscaleResolution::Uhd4K;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(studio_slider(
-                    "sl-sharp",
-                    "Lens Crispness",
-                    format!("{:.0}%", cfg.upscale_sharpness * 100.0),
-                    cfg.upscale_sharpness,
-                    0.0,
-                    1.0,
-                    false,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.upscale_sharpness = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-denoise",
-                    "Sensor Denoise",
-                    format!("{:.0}%", cfg.denoise_strength * 100.0),
-                    cfg.denoise_strength,
-                    0.0,
-                    1.0,
-                    false,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.denoise_strength = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-grain",
-                    "Optical Micro-Texture",
-                    format!("{:.0}%", cfg.micro_grain * 100.0),
-                    cfg.micro_grain,
-                    0.0,
-                    0.5,
-                    false,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.micro_grain = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-vig",
-                    "35mm Lens Vignette",
-                    format!("{:.0}%", cfg.lens_vignette * 100.0),
-                    cfg.lens_vignette,
-                    0.0,
-                    0.8,
-                    false,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.lens_vignette = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .pt_1()
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(theme::text_secondary())
-                                .child("Skin-Safe Sharpening"),
-                        )
-                        .child(toggle_switch(
-                            "sw-skin",
-                            cfg.skin_protection > 0.1,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.skin_protection = if this.config.skin_protection > 0.1 {
-                                    0.0
-                                } else {
-                                    0.85
-                                };
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        )),
-                );
-            upscale_card = upscale_card.child(body);
-        }
-
-        // ================= 3. FRAME GENERATION ACCORDION =================
-        let fg_open = self.open_section == OpenSection::FrameGen;
-        let mut fg_card = feature_card(fg_open, cfg.frame_gen_enabled).child(feature_header(
-            "hdr-fg",
-            "60 FPS Frame Gen",
-            if cfg.frame_gen_enabled {
-                format!(
-                    "{:.0} → {:.0} FPS · +{:.0}ms",
-                    self.metrics.source_fps,
-                    self.metrics.output_fps,
-                    self.metrics.frame_gen_latency_ms
-                )
-            } else {
-                "Native camera frame rate".to_string()
-            },
-            fg_open,
-            cfg.frame_gen_enabled,
-            cx.listener(|this, _, _, cx| {
-                this.toggle_section(OpenSection::FrameGen);
-                cx.notify();
-            }),
-            toggle_switch(
-                "sw-fg",
-                cfg.frame_gen_enabled,
-                cx.listener(|this, _, _, cx| {
-                    this.config.frame_gen_enabled = !this.config.frame_gen_enabled;
-                    this.mark_changed();
-                    cx.notify();
-                }),
-            ),
-        ));
-
-        if fg_open {
-            let vt_ml = self.worker.vt_ml_supported();
-            let mut body = feature_body().child(
+            Some(
                 div()
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(if vt_ml {
-                        "Apple VideoToolbox ML synthesizes crisp 60 FPS motion frames on Apple Silicon."
-                    } else {
-                        "Optical-flow motion synthesis doubles 30 FPS webcams to smooth 60 FPS."
-                    }),
-            );
-            if !vt_ml {
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_secondary())
-                                .child("Anti-Ghosting Protection"),
-                        )
-                        .child(
-                            segmented_track()
-                                .child(segmented_item(
-                                    "fg-rel",
-                                    "Relaxed",
-                                    (cfg.motion_sensitivity - 0.7).abs() < 0.15,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.config.motion_sensitivity = 0.7;
-                                        this.mark_changed();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(segmented_item(
-                                    "fg-bal",
-                                    "Balanced",
-                                    (cfg.motion_sensitivity - 1.0).abs() < 0.15,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.config.motion_sensitivity = 1.0;
-                                        this.mark_changed();
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(segmented_item(
-                                    "fg-str",
-                                    "Strict",
-                                    (cfg.motion_sensitivity - 1.4).abs() < 0.15,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.config.motion_sensitivity = 1.4;
-                                        this.mark_changed();
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                );
-            }
-            fg_card = fg_card.child(body);
-        }
-
-        // ================= 4. COLOR & CAMERA ACCORDION =================
-        let color_open = self.open_section == OpenSection::ColorCamera;
-        let mut color_card =
-            feature_card(color_open, cfg.color_grading_enabled).child(feature_header(
-                "hdr-color",
-                "Color & Camera",
-                if cfg.color_grading_enabled {
-                    format!("{} · {:+.1} EV", cfg.color_preset.label(), cfg.exposure_ev)
-                } else {
-                    "Bypassed".to_string()
-                },
-                color_open,
-                cfg.color_grading_enabled,
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_section(OpenSection::ColorCamera);
-                    cx.notify();
-                }),
-                toggle_switch(
-                    "sw-color",
-                    cfg.color_grading_enabled,
-                    cx.listener(|this, _, _, cx| {
-                        this.config.color_grading_enabled = !this.config.color_grading_enabled;
-                        this.mark_changed();
-                        cx.notify();
-                    }),
-                ),
-            ));
-
-        if color_open {
-            let body = feature_body()
-                .child(
-                    segmented_track()
-                        .child(segmented_item(
-                            "cp-nat",
-                            "Natural",
-                            cfg.color_preset == ColorPreset::Natural,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::Natural;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "cp-warm",
-                            "Warm",
-                            cfg.color_preset == ColorPreset::StudioWarm,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::StudioWarm;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "cp-cin",
-                            "Cinema",
-                            cfg.color_preset == ColorPreset::CinemaTeal,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::CinemaTeal;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "cp-crisp",
-                            "Crisp",
-                            cfg.color_preset == ColorPreset::CrispClean,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::CrispClean;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "cp-noir",
-                            "Noir",
-                            cfg.color_preset == ColorPreset::MoodyNoir,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::MoodyNoir;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(studio_slider(
-                    "sl-ev",
-                    "Exposure",
-                    format!("{:+.2} EV", cfg.exposure_ev),
-                    cfg.exposure_ev,
-                    -1.5,
-                    1.5,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.exposure_ev = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-con",
-                    "Contrast",
-                    format!("{:+.0}%", cfg.contrast * 100.0),
-                    cfg.contrast,
-                    -0.5,
-                    0.5,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.contrast = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-hi",
-                    "Highlights",
-                    format!("{:+.0}%", cfg.highlights * 100.0),
-                    cfg.highlights,
-                    -0.8,
-                    0.8,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.highlights = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-sh",
-                    "Shadows",
-                    format!("{:+.0}%", cfg.shadows * 100.0),
-                    cfg.shadows,
-                    -0.8,
-                    0.8,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.shadows = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-temp",
-                    "Temperature",
-                    format!("{:+.0}", cfg.temperature * 100.0),
-                    cfg.temperature,
-                    -1.0,
-                    1.0,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.temperature = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-tint",
-                    "Tint",
-                    format!("{:+.0}", cfg.tint * 100.0),
-                    cfg.tint,
-                    -1.0,
-                    1.0,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.tint = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-vib",
-                    "Vibrance",
-                    format!("{:+.0}%", cfg.vibrance * 100.0),
-                    cfg.vibrance,
-                    -0.8,
-                    0.8,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.vibrance = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-clar",
-                    "Lens Clarity",
-                    format!("{:.0}%", cfg.clarity * 100.0),
-                    cfg.clarity,
-                    0.0,
-                    0.8,
-                    false,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.clarity = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .gap_1p5()
-                        .pt_1()
-                        .text_xs()
-                        .child(
-                            div()
-                                .id("cycle-lut-btn")
-                                .flex_1()
-                                .px_2p5()
-                                .py(px(6.0))
-                                .rounded_md()
-                                .bg(if self.active_lut_idx.is_some() {
-                                    theme::accent_soft()
-                                } else {
-                                    theme::bg_pill()
-                                })
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
-                                .text_color(theme::text_primary())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cycle_lut();
-                                    cx.notify();
-                                }))
-                                .child(format!("3D LUT: {}", lut_label)),
-                        )
-                        .child(
-                            div()
-                                .id("import-lut-btn")
-                                .px_2p5()
-                                .py(px(6.0))
-                                .rounded_md()
-                                .bg(theme::bg_pill())
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
-                                .text_color(theme::text_primary())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.import_custom_lut();
-                                    cx.notify();
-                                }))
-                                .child("+ .cube"),
-                        )
-                        .child(
-                            div()
-                                .id("reset-color-btn")
-                                .px_3()
-                                .py(px(6.0))
-                                .rounded_md()
-                                .bg(theme::bg_pill())
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
-                                .text_color(theme::text_secondary())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reset_color_grade();
-                                    cx.notify();
-                                }))
-                                .child("Reset"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1p5()
-                        .text_xs()
-                        .child(
-                            div()
-                                .id("toggle-hw-ae")
-                                .flex_1()
-                                .py(px(5.0))
-                                .flex()
-                                .justify_center()
-                                .rounded_md()
-                                .bg(if cfg.lock_hw_exposure {
-                                    theme::accent_soft()
-                                } else {
-                                    rgb(0x10131b)
-                                })
-                                .text_color(if cfg.lock_hw_exposure {
-                                    rgb(0xffffff)
-                                } else {
-                                    theme::text_muted()
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.lock_hw_exposure = !this.config.lock_hw_exposure;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }))
-                                .child(if cfg.lock_hw_exposure {
-                                    "AE Locked"
-                                } else {
-                                    "Auto Exposure"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("toggle-hw-wb")
-                                .flex_1()
-                                .py(px(5.0))
-                                .flex()
-                                .justify_center()
-                                .rounded_md()
-                                .bg(if cfg.lock_hw_white_balance {
-                                    theme::accent_soft()
-                                } else {
-                                    rgb(0x10131b)
-                                })
-                                .text_color(if cfg.lock_hw_white_balance {
-                                    rgb(0xffffff)
-                                } else {
-                                    theme::text_muted()
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.lock_hw_white_balance =
-                                        !this.config.lock_hw_white_balance;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }))
-                                .child(if cfg.lock_hw_white_balance {
-                                    "WB Locked"
-                                } else {
-                                    "Auto WB"
-                                }),
-                        ),
-                );
-            color_card = color_card.child(body);
-        }
-
-        // ================= 5. EYE CONTACT ACCORDION =================
-        let eye_open = self.open_section == OpenSection::EyeContact;
-        let mut eye_card = feature_card(eye_open, cfg.eye_contact_enabled).child(feature_header(
-            "hdr-eye",
-            "Eye Contact",
-            if cfg.eye_contact_enabled {
-                if let Some((gp, gy)) = self.telemetry.gaze3d_deg {
-                    format!("Gaze360 3D · P {:+.0}° Y {:+.0}°", gp, gy)
-                } else {
-                    format!("Gaze360 3D · {:.0}%", cfg.eye_contact_strength * 100.0)
-                }
-            } else {
-                "Off".to_string()
-            },
-            eye_open,
-            cfg.eye_contact_enabled,
-            cx.listener(|this, _, _, cx| {
-                this.toggle_section(OpenSection::EyeContact);
-                cx.notify();
-            }),
-            toggle_switch(
-                "sw-eye",
-                cfg.eye_contact_enabled,
-                cx.listener(|this, _, _, cx| {
-                    this.config.eye_contact_enabled = !this.config.eye_contact_enabled;
-                    this.mark_changed();
-                    cx.notify();
-                }),
-            ),
-        ));
-
-        if eye_open {
-            let body = feature_body()
-                .child(studio_slider(
-                    "sl-eye-str",
-                    "Correction Strength",
-                    format!("{:.0}%", cfg.eye_contact_strength * 100.0),
-                    cfg.eye_contact_strength,
-                    0.3,
-                    1.5,
-                    false,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.eye_contact_strength = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-eye-lift",
-                    "Vertical Lens Lift",
-                    format!("{:+.0}%", cfg.eye_vertical_lift * 100.0),
-                    cfg.eye_vertical_lift,
-                    -0.10,
-                    0.34,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.eye_vertical_lift = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(studio_slider(
-                    "sl-eye-bias",
-                    "Horizontal Target",
-                    format!("{:+.0}%", cfg.eye_horizontal_bias * 100.0),
-                    cfg.eye_horizontal_bias,
-                    -0.25,
-                    0.25,
-                    true,
-                    |v| {
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.config.eye_horizontal_bias = v;
-                            this.mark_changed();
-                            cx.notify();
-                        }))
-                    },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .gap_1p5()
-                        .pt_1()
-                        .text_xs()
-                        .child(
-                            div()
-                                .id("calibrate-cam")
-                                .flex_1()
-                                .py(px(6.0))
-                                .flex()
-                                .justify_center()
-                                .rounded_md()
-                                .bg(if self.calibrated {
-                                    rgb(0x1b3d2b)
-                                } else {
-                                    theme::bg_pill()
-                                })
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
-                                .text_color(if self.calibrated {
-                                    theme::success()
-                                } else {
-                                    theme::text_primary()
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.calibrate_camera_gaze();
-                                    cx.notify();
-                                }))
-                                .child(if self.calibrated {
-                                    "✓ Lens Calibrated"
-                                } else {
-                                    "Calibrate: Look at Lens"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("eye-hud-toggle")
-                                .px_2p5()
-                                .py(px(6.0))
-                                .rounded_md()
-                                .bg(if cfg.show_tracking_hud {
-                                    theme::accent()
-                                } else {
-                                    theme::bg_pill()
-                                })
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
-                                .text_color(if cfg.show_tracking_hud {
-                                    rgb(0xffffff)
-                                } else {
-                                    theme::text_secondary()
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config.show_tracking_hud = !this.config.show_tracking_hud;
-                                    this.mark_changed();
-                                    cx.notify();
-                                }))
-                                .child("HUD"),
-                        )
-                        .child(
-                            div()
-                                .id("reset-cal")
-                                .px_3()
-                                .py(px(6.0))
-                                .rounded_md()
-                                .bg(theme::bg_pill())
-                                .hover(|s| s.bg(theme::bg_pill_hover()))
-                                .text_color(theme::text_secondary())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reset_calibration();
-                                    cx.notify();
-                                }))
-                                .child("Reset"),
-                        ),
-                );
-            eye_card = eye_card.child(body);
-        }
-
-        // ================= 6. FACE TRACKING ACCORDION =================
-        let face_open = self.open_section == OpenSection::FaceTracking;
-        let framing_label = match cfg.framing_preset {
-            FramingPreset::Tight => "Tight",
-            FramingPreset::Studio => "Studio",
-            FramingPreset::Wide => "Wide",
-        };
-        let mut face_card =
-            feature_card(face_open, cfg.face_tracking_enabled).child(feature_header(
-                "hdr-face",
-                "Face Tracking",
-                if cfg.face_tracking_enabled {
-                    format!("{} · {:.2}×", framing_label, self.telemetry.gimbal_zoom)
-                } else {
-                    "Static frame".to_string()
-                },
-                face_open,
-                cfg.face_tracking_enabled,
-                cx.listener(|this, _, _, cx| {
-                    this.toggle_section(OpenSection::FaceTracking);
-                    cx.notify();
-                }),
-                toggle_switch(
-                    "sw-face",
-                    cfg.face_tracking_enabled,
-                    cx.listener(|this, _, _, cx| {
-                        this.config.face_tracking_enabled = !this.config.face_tracking_enabled;
-                        this.mark_changed();
-                        cx.notify();
-                    }),
-                ),
-            ));
-
-        if face_open {
-            let body = feature_body()
-                .child(
-                    segmented_track()
-                        .child(segmented_item(
-                            "fr-tight",
-                            "Tight",
-                            cfg.framing_preset == FramingPreset::Tight,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.framing_preset = FramingPreset::Tight;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "fr-studio",
-                            "Studio",
-                            cfg.framing_preset == FramingPreset::Studio,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.framing_preset = FramingPreset::Studio;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "fr-wide",
-                            "Wide",
-                            cfg.framing_preset == FramingPreset::Wide,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.framing_preset = FramingPreset::Wide;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(
-                    segmented_track()
-                        .child(segmented_item(
-                            "sp-snap",
-                            "Snappy",
-                            (cfg.auto_frame_smoothing - 0.42).abs() < 0.12,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.auto_frame_smoothing = 0.42;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "sp-bal",
-                            "Balanced",
-                            (cfg.auto_frame_smoothing - 0.72).abs() < 0.12,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.auto_frame_smoothing = 0.72;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "sp-smooth",
-                            "Cinematic",
-                            (cfg.auto_frame_smoothing - 0.88).abs() < 0.12,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.auto_frame_smoothing = 0.88;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .pt_1()
-                        .text_xs()
-                        .child(
-                            div()
-                                .text_color(theme::text_secondary())
-                                .child("Auto-Level Horizon"),
-                        )
-                        .child(toggle_switch(
-                            "sw-horizon",
-                            cfg.auto_level_horizon,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.auto_level_horizon = !this.config.auto_level_horizon;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        )),
-                );
-            face_card = face_card.child(body);
-        }
-
-        // ================= UNIFIED STUDIO WINDOW =================
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(theme::bg_window())
-            .text_color(theme::text_primary())
-            // Unified Frameless macOS Titlebar (52px tall, native traffic lights on left)
-            .child(
-                div()
-                    .h(px(52.0))
+                    .id("perf-popover")
+                    .absolute()
+                    .top(px(52.0))
+                    .right(px(14.0))
+                    .w(px(290.0))
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(theme::bg_popover())
+                    .border_1()
+                    .border_color(rgba(0xffffff26))
+                    .shadow_lg()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .pl(px(84.0)) // clear space for native macOS traffic light buttons
-                    .pr_4()
-                    .bg(theme::bg_chrome())
-                    .border_b_1()
-                    .border_color(theme::border_subtle())
-                    .window_control_area(WindowControlArea::Drag)
+                    .flex_col()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(theme::accent()),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
-                                    .child("Presence"),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_md()
-                                    .bg(theme::bg_pill())
-                                    .border_1()
-                                    .border_color(theme::border_subtle())
-                                    .text_xs()
-                                    .text_color(theme::text_secondary())
-                                    .child(format!(
-                                        "{}×{} → {}",
-                                        self.metrics.src_width,
-                                        self.metrics.src_height,
-                                        cfg.upscale_resolution.label()
-                                    )),
-                            ),
-                    )
-                    // Right Header Controls: Clean Broadcast Feed + Quiet Mode + Live Telemetry Capsule
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(dock_pill(
-                                "hdr-clean-feed",
-                                "Clean Feed",
-                                false,
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.open_broadcast_window(cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(dock_pill(
-                                "hdr-quiet-mode",
-                                "Quiet Mode",
-                                false,
-                                false,
-                                cx.listener(|_this, _, _, _cx| {
-                                    MacMenuBar::hide_to_quiet_mode();
-                                }),
-                            ))
+                            .justify_between()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2p5()
-                                    .px_3()
-                                    .py(px(5.0))
-                                    .rounded_full()
-                                    .bg(theme::bg_card())
-                                    .border_1()
-                                    .border_color(theme::border_subtle())
-                                    .text_xs()
+                                    .gap(px(7.0))
                                     .child(
                                         div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Performance"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
                                             .rounded_full()
-                                            .bg(if budget_ok {
-                                                theme::success()
+                                            .bg(if !streaming {
+                                                theme::bg_surface()
+                                            } else if budget_ok {
+                                                rgba(0x34d39922)
+                                            } else {
+                                                rgba(0xf59e0b22)
+                                            })
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if !streaming {
+                                                theme::text_muted()
+                                            } else if budget_ok {
+                                                theme::live_green()
+                                            } else {
+                                                theme::amber()
+                                            })
+                                            .child(if !streaming {
+                                                "Standby"
+                                            } else if budget_ok {
+                                                "Live Ready"
+                                            } else {
+                                                "High Load"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("close-perf-pop")
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_surface_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.perf_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon("x", 11.5).text_color(theme::text_muted())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(metric_row("Output", out_dim))
+                            .child(metric_row(
+                                "Frame Rate",
+                                if streaming {
+                                    format!(
+                                        "{:.0} → {:.0} fps",
+                                        self.metrics.source_fps, self.metrics.output_fps
+                                    )
+                                } else {
+                                    "—".to_string()
+                                },
+                            ))
+                            .child(metric_row(
+                                "Total Latency",
+                                if streaming {
+                                    format!("{:.1} ms", self.metrics.total_ms)
+                                } else {
+                                    "—".to_string()
+                                },
+                            ))
+                            .child(metric_row(
+                                "GPU Render",
+                                if streaming {
+                                    format!("{:.1} ms", self.metrics.gpu_render_ms)
+                                } else {
+                                    "—".to_string()
+                                },
+                            ))
+                            .child(metric_row(
+                                "AI Pipeline",
+                                if streaming {
+                                    format!("{:.1} ms", self.telemetry.ai_wall_ms)
+                                } else {
+                                    "—".to_string()
+                                },
+                            )),
+                    )
+                    .child(hairline_divider())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::text_muted())
+                                    .child("Active Apple Silicon Engines"),
+                            )
+                            .child(chip_wrap),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        // ================= UNIFIED STUDIO WINDOW =================
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .font_family(".AppleSystemUIFont")
+            .bg(theme::bg_stage())
+            .text_color(theme::text_primary())
+            // Unified 46px Translucent macOS Titlebar
+            .child(
+                div()
+                    .h(px(46.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pl(px(80.0))
+                    .pr(px(12.0))
+                    .bg(theme::bg_chrome())
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .window_control_area(WindowControlArea::Drag)
+                    // Left: Brand Mark + Title + Profile Switcher
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(icon("brand", 16.0).text_color(theme::text_primary()))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Presence"),
+                                    ),
+                            )
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(theme::hairline_strong()))
+                            .child(
+                                div()
+                                    .id("profiles-dropdown-btn")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .bg(if self.profiles_open {
+                                        theme::bg_surface_active()
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .hover(|s| s.bg(theme::bg_surface_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.profiles_open = !this.profiles_open;
+                                        if this.profiles_open {
+                                            this.perf_open = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_primary())
+                                            .child(active_profile_name),
+                                    )
+                                    .when(dirty, |d| {
+                                        d.child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .rounded_full()
+                                                .bg(theme::amber()),
+                                        )
+                                    })
+                                    .child(
+                                        icon("chevron_down", 12.0)
+                                            .text_color(theme::text_muted()),
+                                    ),
+                            ),
+                    )
+                    // Right: Camera Selector + Quiet Telemetry Pill + Broadcast & Quiet Icons
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id("hdr-camera-btn")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme::bg_surface_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_camera();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        icon("camera", 13.0).text_color(theme::text_secondary()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme::text_secondary())
+                                            .child(short_camera),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("hdr-perf-btn")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if self.perf_open {
+                                        theme::bg_surface_active()
+                                    } else {
+                                        theme::bg_surface()
+                                    })
+                                    .border_1()
+                                    .border_color(theme::hairline())
+                                    .hover(|s| s.bg(theme::bg_surface_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.perf_open = !this.perf_open;
+                                        if this.perf_open {
+                                            this.profiles_open = false;
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(5.5))
+                                            .h(px(5.5))
+                                            .rounded_full()
+                                            .bg(if !streaming {
+                                                theme::text_muted()
+                                            } else if budget_ok {
+                                                theme::live_green()
                                             } else {
                                                 theme::amber()
                                             }),
                                     )
                                     .child(
                                         div()
+                                            .text_size(px(11.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme::text_primary())
-                                            .child(format!(
-                                                "{:.0}→{:.0} FPS · {:.0} ms",
-                                                self.metrics.source_fps,
-                                                self.metrics.output_fps,
-                                                self.metrics.total_ms
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme::text_muted())
-                                            .child(format!(
-                                                "GPU {:.1}ms · AI {:.1}ms",
-                                                self.metrics.gpu_render_ms,
-                                                self.telemetry.ai_wall_ms
-                                            )),
+                                            .text_color(if streaming {
+                                                theme::text_primary()
+                                            } else {
+                                                theme::text_secondary()
+                                            })
+                                            .child(if streaming {
+                                                format!(
+                                                    "{:.0} fps · {:.0} ms",
+                                                    self.metrics.output_fps, self.metrics.total_ms
+                                                )
+                                            } else {
+                                                "Standby".to_string()
+                                            }),
                                     ),
-                            ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(1.0))
+                                    .h(px(14.0))
+                                    .mx(px(3.0))
+                                    .bg(theme::hairline_strong()),
+                            )
+                            .child(toolbar_icon_btn(
+                                "hdr-clean-feed",
+                                "broadcast",
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_broadcast_window(cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toolbar_icon_btn(
+                                "hdr-quiet-mode",
+                                "quiet",
+                                false,
+                                cx.listener(|_this, _, _, _cx| {
+                                    MacMenuBar::hide_to_quiet_mode();
+                                }),
+                            )),
                     ),
             )
-            // Main Split: Full-Bleed Hero Viewfinder + Flush Studio Inspector Sidebar
+            // Main Workspace Split: Hero Cinema Stage + 5-Tab Right Inspector
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .overflow_hidden()
-                    // Hero Video Stage
+                    // Left: Hero Viewfinder Stage
                     .child(
                         div()
                             .flex()
                             .flex_1()
-                            .p_4()
+                            .p(px(14.0))
                             .overflow_hidden()
                             .child(
                                 div()
                                     .size_full()
-                                    .rounded_2xl()
-                                    .bg(rgb(0x050608))
+                                    .rounded(px(14.0))
+                                    .bg(rgb(0x060608))
                                     .border_1()
-                                    .border_color(theme::border_subtle())
+                                    .border_color(theme::hairline())
                                     .overflow_hidden()
                                     .child(viewfinder),
                             ),
                     )
-                    // Flush Right Studio Inspector Sidebar
+                    // Right: Calm 5-Tab Studio Inspector (318px)
                     .child(
                         div()
-                            .w(px(344.0))
+                            .w(px(318.0))
                             .h_full()
                             .flex()
                             .flex_col()
                             .bg(theme::bg_chrome())
                             .border_l_1()
-                            .border_color(theme::border_subtle())
+                            .border_color(theme::hairline())
+                            // Top Pinned 5-Tab Navigation Bar
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .px(px(8.0))
+                                    .py(px(7.0))
+                                    .border_b_1()
+                                    .border_color(theme::hairline())
+                                    .child(inspector_tab(
+                                        "tab-scene",
+                                        "layers",
+                                        "Scene",
+                                        self.active_tab == StudioTab::Scene,
+                                        scene_active,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = StudioTab::Scene;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(inspector_tab(
+                                        "tab-light",
+                                        "sun",
+                                        "Light",
+                                        self.active_tab == StudioTab::Light,
+                                        light_active,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = StudioTab::Light;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(inspector_tab(
+                                        "tab-camera",
+                                        "aperture",
+                                        "Camera",
+                                        self.active_tab == StudioTab::Camera,
+                                        camera_active,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = StudioTab::Camera;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(inspector_tab(
+                                        "tab-look",
+                                        "sparkles",
+                                        "Look",
+                                        self.active_tab == StudioTab::Look,
+                                        look_active,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = StudioTab::Look;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(inspector_tab(
+                                        "tab-creative",
+                                        "wand",
+                                        "Creative",
+                                        self.active_tab == StudioTab::Creative,
+                                        creative_active,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_tab = StudioTab::Creative;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            // Flat Scrollable Tab Content
                             .child(
                                 div()
                                     .id("inspector-scroll")
                                     .flex()
                                     .flex_1()
                                     .flex_col()
-                                    .p_3p5()
-                                    .gap_2()
+                                    .px(px(16.0))
+                                    .pt(px(16.0))
+                                    .pb(px(28.0))
                                     .overflow_y_scroll()
-                                    .child(section_label("PROFILE"))
-                                    .child(profiles_card)
-                                    .child(div().pt_1p5().child(section_label("STUDIO CONTROLS")))
-                                    .child(bg_card)
-                                    .child(upscale_card)
-                                    .child(fg_card)
-                                    .child(color_card)
-                                    .child(self.render_lighting_card(cx))
-                                    .child(self.render_grooming_card(cx))
-                                    .child(self.render_style_filters_card(cx))
-                                    .child(self.render_vtuber_card(cx))
-                                    .child(eye_card)
-                                    .child(face_card)
-                                    .child(self.render_overlays_pip_card(cx)),
-                            )
-                            // Pinned Minimal Hardware Status Footer
-                            .child(
-                                div()
-                                    .px_4()
-                                    .py_2p5()
-                                    .border_t_1()
-                                    .border_color(theme::border_subtle())
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .w(px(6.0))
-                                                    .h(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(if self.last_face.face_detected {
-                                                        theme::success()
-                                                    } else {
-                                                        theme::text_muted()
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(theme::text_secondary())
-                                                    .child(gpu_name),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(theme::text_muted())
-                                            .child({
-                                                let mut tags = Vec::new();
-                                                if metalfx_on {
-                                                    tags.push("MetalFX");
-                                                }
-                                                if self.worker.vt_ml_supported() {
-                                                    tags.push("VT ML");
-                                                }
-                                                let ai = self.worker.neural_backend();
-                                                if tags.is_empty() {
-                                                    ai
-                                                } else if ai.is_empty() {
-                                                    tags.join(" · ")
-                                                } else {
-                                                    format!("{} · {}", tags.join(" · "), ai)
-                                                }
-                                            }),
-                                    ),
+                                    .child(inspector_content),
                             ),
                     ),
             )
+            .when(self.profiles_open || self.perf_open, |d| {
+                d.child(
+                    div()
+                        .id("popover-dismiss-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.profiles_open = false;
+                            this.perf_open = false;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when_some(profiles_popover, |d, pop| d.child(pop))
+            .when_some(perf_popover, |d, pop| d.child(pop))
     }
 }
 
@@ -3047,20 +2327,23 @@ fn main() {
         .with_max_level(tracing::Level::WARN)
         .init();
 
-    Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1320.0), px(820.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Presence".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(16.0), px(18.0))),
-                }),
-                ..Default::default()
-            },
-            |_, cx| cx.new(PresenceApp::new),
-        )
-        .expect("failed to open Presence window");
-    });
+    Application::new()
+        .with_assets(PresenceAssets)
+        .run(|cx: &mut App| {
+            let bounds = Bounds::centered(None, size(px(1380.0), px(770.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_background: WindowBackgroundAppearance::Blurred,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Presence".into()),
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(16.0), px(17.0))),
+                    }),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(PresenceApp::new),
+            )
+            .expect("failed to open Presence window");
+        });
 }

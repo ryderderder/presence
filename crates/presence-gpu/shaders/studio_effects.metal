@@ -1180,8 +1180,8 @@ kernel void cinema_cas_and_grade(
     // Split Screen: left half renders pure unprocessed camera (with matching mirror)
     uint split_x = p.out_w / 2;
     if (p.show_before_after != 0u) {
-        if (abs(int(gid.x) - int(split_x)) <= int(max(1u, p.out_w / 960u))) {
-            out_tex.write(float4(0.345, 0.396, 0.949, 1.0), gid);
+        if (abs(int(gid.x) - int(split_x)) <= int(max(1u, p.out_w / 1600u))) {
+            out_tex.write(float4(0.93, 0.93, 0.95, 1.0), gid);
             return;
         }
         if (gid.x < split_x) {
