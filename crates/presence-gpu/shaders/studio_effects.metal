@@ -1155,8 +1155,127 @@ inline float3 composite_pip(
 }
 
 // ============================================================================
-// KERNEL 5: Final 4K Studio Composite (MetalFX + VTuber 3D + Background + Creative Filters
-//           + Skin-Protected CAS + 32-bit Filmic Color Grade + Dual-Cam PiP + Lower-Third)
+// KERNEL 4B: Zero-Copy Neural 2x Portrait SR Bridges (FP16 NHWC <-> RGBA16F Texture)
+// Feeds MPSGraph 2xNomosUni_compact_otf_medium directly on unified Apple Silicon memory.
+// ============================================================================
+kernel void extract_neural_sr_roi(
+    texture2d<float, access::sample> src_tex [[texture(0)]],
+    device half*                     out_buf [[buffer(0)]],
+    constant StudioParams&           p       [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    constexpr uint IN_W = 384u;
+    constexpr uint IN_H = 384u;
+    if (gid.x >= IN_W || gid.y >= IN_H) return;
+
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float2 uv_t = (float2(gid) + 0.5) / float2(IN_W, IN_H);
+    float2 src_uv = float2(
+        mix(p.neural_sr_x0, p.neural_sr_x1, uv_t.x),
+        mix(p.neural_sr_y0, p.neural_sr_y1, uv_t.y)
+    );
+    float3 rgb = clamp(src_tex.sample(s, src_uv).rgb, float3(0.0), float3(1.0));
+    uint idx = (gid.y * IN_W + gid.x) * 3u;
+    out_buf[idx + 0u] = half(rgb.r);
+    out_buf[idx + 1u] = half(rgb.g);
+    out_buf[idx + 2u] = half(rgb.b);
+}
+
+kernel void unpack_neural_sr_roi(
+    device const half*              in_buf   [[buffer(0)]],
+    texture2d<float, access::write> sr_tex   [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    constexpr uint OUT_W = 768u;
+    constexpr uint OUT_H = 768u;
+    if (gid.x >= OUT_W || gid.y >= OUT_H) return;
+
+    uint idx = (gid.y * OUT_W + gid.x) * 3u;
+    float3 rgb = float3(float(in_buf[idx + 0u]), float(in_buf[idx + 1u]), float(in_buf[idx + 2u]));
+    sr_tex.write(float4(clamp(rgb, float3(0.0), float3(1.0)), 1.0), gid);
+}
+
+// ============================================================================
+// KERNEL 4C: Black Pro-Mist 1/8 Highlight Bloom + Warm RED Film Halation
+// Quarter-res separable Gaussian highlight diffusion eliminates harsh digital webcam clipping!
+// ============================================================================
+kernel void cinema_bloom_extract(
+    texture2d<float, access::sample> src_tex   [[texture(0)]],
+    texture2d<float, access::write>  bloom_tex [[texture(1)]],
+    constant StudioParams&           p         [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint bw = bloom_tex.get_width();
+    uint bh = bloom_tex.get_height();
+    if (gid.x >= bw || gid.y >= bh) return;
+
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float2 uv = (float2(gid) + 0.5) / float2(bw, bh);
+    float2 off = 0.35 / float2(bw, bh);
+    float3 c = 0.25 * (
+        src_tex.sample(s, uv + float2(-off.x, -off.y)).rgb +
+        src_tex.sample(s, uv + float2( off.x, -off.y)).rgb +
+        src_tex.sample(s, uv + float2(-off.x,  off.y)).rgb +
+        src_tex.sample(s, uv + float2( off.x,  off.y)).rgb
+    );
+    float y = luma(c);
+    // Soft Pro-Mist knee captures bright windows, practical lamps, eye catchlights & glowing cheek highlights
+    float mask = smoothstep(0.46, 0.96, y);
+    float3 pro_mist = c * mask * mask;
+    // Film halation bleeds predominantly warm crimson-amber around high-intensity edges
+    float hal_mask = smoothstep(0.68, 1.00, y);
+    float3 halation = float3(1.28, 0.42, 0.16) * (y * hal_mask * 0.55);
+    bloom_tex.write(float4(pro_mist + halation, 1.0), gid);
+}
+
+kernel void cinema_bloom_blur_h(
+    texture2d<float, access::sample> src_tex [[texture(0)]],
+    texture2d<float, access::write>  dst_tex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint w = dst_tex.get_width();
+    uint h = dst_tex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    float dx = 1.65 / float(w);
+    const float wt[5] = { 0.204164, 0.180174, 0.123832, 0.066282, 0.027631 };
+    float3 acc = src_tex.sample(s, uv).rgb * wt[0];
+    for (int i = 1; i < 5; i++) {
+        float o = dx * float(i);
+        acc += (src_tex.sample(s, uv + float2(o, 0.0)).rgb +
+                src_tex.sample(s, uv - float2(o, 0.0)).rgb) * wt[i];
+    }
+    dst_tex.write(float4(acc, 1.0), gid);
+}
+
+kernel void cinema_bloom_blur_v(
+    texture2d<float, access::sample> src_tex [[texture(0)]],
+    texture2d<float, access::write>  dst_tex [[texture(1)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    uint w = dst_tex.get_width();
+    uint h = dst_tex.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+
+    constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+    float2 uv = (float2(gid) + 0.5) / float2(w, h);
+    float dy = 1.65 / float(h);
+    const float wt[5] = { 0.204164, 0.180174, 0.123832, 0.066282, 0.027631 };
+    float3 acc = src_tex.sample(s, uv).rgb * wt[0];
+    for (int i = 1; i < 5; i++) {
+        float o = dy * float(i);
+        acc += (src_tex.sample(s, uv + float2(0.0, o)).rgb +
+                src_tex.sample(s, uv - float2(0.0, o)).rgb) * wt[i];
+    }
+    dst_tex.write(float4(acc, 1.0), gid);
+}
+
+// ============================================================================
+// KERNEL 5: Final 4K Studio Composite (MetalFX + 2x Neural Portrait SR + VTuber 3D
+//           + Background + Creative Filters + Noise-Cored Cinema Acutance
+//           + Pro-Mist Halation Bloom + RED IPP2 32-bit Filmic Color Grade)
 // ============================================================================
 kernel void cinema_cas_and_grade(
     texture2d<float, access::read>   up_tex          [[texture(0)]],
@@ -1170,6 +1289,8 @@ kernel void cinema_cas_and_grade(
     texture2d<float, access::sample> pip_tex         [[texture(8)]],
     texture2d<float, access::sample> lower_third_tex [[texture(9)]],
     texture2d<float, access::sample> depth_tex       [[texture(10)]],
+    texture2d<float, access::sample> neural_sr_tex   [[texture(11)]],
+    texture2d<float, access::sample> bloom_tex       [[texture(12)]],
     constant StudioParams& p                         [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]])
 {
@@ -1209,42 +1330,7 @@ kernel void cinema_cas_and_grade(
     float3 w_px = up_tex.read(uint2(xm, gid.y)).rgb;
     float3 e_px = up_tex.read(uint2(xp, gid.y)).rgb;
 
-    // 1. Skin-Protected FidelityFX CAS (4K optical lens acutance)
-    float skin = skin_mask_srgb(c);
-    float eff_sharp = p.upscale_sharpness * (1.0 - 0.65 * p.skin_protection * skin);
-
-    if (eff_sharp > 0.005 && p.avatar_mode == 0u) {
-        float3 mn = min(c, min(min(n, s_px), min(w_px, e_px)));
-        float3 mx_c = max(c, max(max(n, s_px), max(w_px, e_px)));
-        float3 inv_mx = 1.0 / max(mx_c, float3(1e-4));
-        float3 amp = sqrt(clamp(min(mn, 1.0 - mx_c) * inv_mx, 0.0, 1.0));
-        float peak = -1.0 / mix(8.0, 4.6, clamp(eff_sharp, 0.0, 1.0));
-        float3 wt = amp * peak;
-        c = clamp((c + (n + s_px + w_px + e_px) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
-    }
-
-    // 2. Local Midtone Clarity
-    if (p.clarity > 0.01 && p.avatar_mode == 0u) {
-        uint x2m = gid.x > 2 ? gid.x - 2 : 0;
-        uint x2p = gid.x + 2 < p.out_w ? gid.x + 2 : mx;
-        uint y2m = gid.y > 2 ? gid.y - 2 : 0;
-        uint y2p = gid.y + 2 < p.out_h ? gid.y + 2 : my;
-        float3 blur = 0.25 * (
-            up_tex.read(uint2(x2m, y2m)).rgb + up_tex.read(uint2(x2p, y2m)).rgb +
-            up_tex.read(uint2(x2m, y2p)).rgb + up_tex.read(uint2(x2p, y2p)).rgb
-        );
-        float y_m = luma(c);
-        float midtone_w = 4.0 * y_m * (1.0 - y_m);
-        float clarity_amt = p.clarity * 0.42 * midtone_w * (1.0 - 0.55 * skin);
-        c = clamp(c + (c - blur) * clarity_amt, 0.0, 1.0);
-    }
-
-    // 3. True 4K Background Compositing + VTuber 3D Avatar Replacement
-    bool is_chroma_green = (p.bg_mode == 2u && p.bg_removal_style == 2u);
-    float3 bg_color = render_removal_backdrop(out_uv, 0u);
-    bool composite_bg = (p.bg_mode != 0u && p.bg_has_mask != 0u) || (p.avatar_mode != 0u);
-
-    // Compute source-space UV matching gimbal + mirror (reused for 3D depth bokeh & AR occlusion)
+    // Compute source-space UV matching gimbal + mirror (reused for Neural 2x Portrait SR, 3D depth bokeh & AR occlusion)
     float2 src_uv_g = out_uv;
     if (p.mirror_camera != 0u) src_uv_g.x = 1.0 - src_uv_g.x;
     {
@@ -1256,6 +1342,68 @@ kernel void cinema_cas_and_grade(
         float ry_g =  dx_g * aspect_g * p.gimbal_roll_sin + dy_g * p.gimbal_roll_cos;
         src_uv_g = clamp(float2(p.gimbal_cx + rx_g, p.gimbal_cy + ry_g), float2(0.0), float2(1.0));
     }
+
+    // 0. True Neural 2x Portrait Super-Resolution (2xNomosUni_compact_otf_medium via Metal MPSGraph FP16!)
+    // Seamlessly feathered directly at full 4K output resolution over the tracked face, eyes, glasses & hair!
+    float neural_sr_mask = 0.0;
+    if (p.neural_sr_active != 0u && p.avatar_mode == 0u) {
+        float rw = max(p.neural_sr_x1 - p.neural_sr_x0, 1e-4);
+        float rh = max(p.neural_sr_y1 - p.neural_sr_y0, 1e-4);
+        float2 r_uv = (src_uv_g - float2(p.neural_sr_x0, p.neural_sr_y0)) / float2(rw, rh);
+        if (r_uv.x > 0.0 && r_uv.x < 1.0 && r_uv.y > 0.0 && r_uv.y < 1.0) {
+            float2 d = (r_uv - 0.5) * 2.0;
+            float r2 = dot(d, d);
+            // Smooth raised-cosine elliptical feather + foreground alpha gate so neural SR
+            // enhances eyes, glasses, skin & hair organically WITHOUT fighting DSLR bokeh behind the head!
+            float fg_gate = (p.bg_has_mask != 0u && p.bg_mode != 0u) ? smoothstep(0.32, 0.85, fg_alpha) : 1.0;
+            neural_sr_mask = smoothstep(0.96, 0.34, r2) * fg_gate;
+            if (neural_sr_mask > 0.005) {
+                float3 sr_c = neural_sr_tex.sample(lin_s, r_uv).rgb;
+                c = mix(c, sr_c, neural_sr_mask * 0.62);
+            }
+        }
+    }
+
+    // 1. Noise-Cored Skin-Protected FidelityFX CAS (4K cinema optical lens acutance — ZERO grain boost!)
+    float skin = skin_mask_srgb(c);
+    float eff_sharp = p.upscale_sharpness * (1.0 - 0.62 * p.skin_protection * skin) * (1.0 - 0.45 * neural_sr_mask);
+
+    if (eff_sharp > 0.005 && p.avatar_mode == 0u) {
+        float3 avg_nb = 0.25 * (n + s_px + w_px + e_px);
+        float local_contrast = length(c - avg_nb);
+        // Noise coring gate: ignores tiny flat-wall sensor jitter (<1.2% contrast) so 4K stays glass-clean!
+        float coring = smoothstep(0.012, 0.055, local_contrast);
+        float3 mn = min(c, min(min(n, s_px), min(w_px, e_px)));
+        float3 mx_c = max(c, max(max(n, s_px), max(w_px, e_px)));
+        float3 inv_mx = 1.0 / max(mx_c, float3(1e-4));
+        float3 amp = sqrt(clamp(min(mn, 1.0 - mx_c) * inv_mx, 0.0, 1.0));
+        float peak = -1.0 / mix(8.5, 4.8, clamp(eff_sharp * coring, 0.0, 1.0));
+        float3 wt = amp * peak;
+        c = clamp((c + (n + s_px + w_px + e_px) * wt) / (1.0 + 4.0 * wt), 0.0, 1.0);
+    }
+
+    // 2. Broad-Radius Cinema Micro-Contrast (Cooke S4 dimensional midtone pop, zero digital haloing!)
+    if (p.clarity > 0.01 && p.avatar_mode == 0u) {
+        uint rx_off = max(3u, p.out_w / 320u);
+        uint ry_off = max(3u, p.out_h / 180u);
+        uint x2m = gid.x > rx_off ? gid.x - rx_off : 0;
+        uint x2p = gid.x + rx_off < p.out_w ? gid.x + rx_off : mx;
+        uint y2m = gid.y > ry_off ? gid.y - ry_off : 0;
+        uint y2p = gid.y + ry_off < p.out_h ? gid.y + ry_off : my;
+        float3 blur = 0.25 * (
+            up_tex.read(uint2(x2m, y2m)).rgb + up_tex.read(uint2(x2p, y2m)).rgb +
+            up_tex.read(uint2(x2m, y2p)).rgb + up_tex.read(uint2(x2p, y2p)).rgb
+        );
+        float y_m = luma(c);
+        float midtone_w = 4.0 * y_m * (1.0 - y_m);
+        float clarity_amt = p.clarity * 0.48 * midtone_w * (1.0 - 0.50 * skin);
+        c = clamp(c + (c - blur) * clarity_amt, 0.0, 1.0);
+    }
+
+    // 3. True 4K Background Compositing + VTuber 3D Avatar Replacement
+    bool is_chroma_green = (p.bg_mode == 2u && p.bg_removal_style == 2u);
+    float3 bg_color = render_removal_backdrop(out_uv, 0u);
+    bool composite_bg = (p.bg_mode != 0u && p.bg_has_mask != 0u) || (p.avatar_mode != 0u);
 
     if (composite_bg) {
         if (p.bg_mode == 1u && p.bg_has_mask != 0u) {
@@ -1293,8 +1441,16 @@ kernel void cinema_cas_and_grade(
         c = apply_creative_filter(c, fg_alpha, out_uv, src_uv_g, n, s_px, w_px, e_px, depth_tex, p);
     }
 
-    // 4. 32-Bit Linear Filmic Color Grading Pipeline
+    // 4. 32-Bit Linear RED IPP2 Filmic Color Grading & Cinema Optics Pipeline
     float3 lin = srgb_to_linear(c);
+
+    // 4A. Hollywood Gaffer Subject-Background Separation (subtle theatrical depth even in natural rooms!)
+    if (p.subject_separation > 0.01 && p.bg_has_mask != 0u && !is_chroma_green && p.avatar_mode == 0u) {
+        float bg_dim = 1.0 - p.subject_separation * 0.22;
+        float fg_lift = 1.0 + p.subject_separation * 0.09;
+        lin *= mix(bg_dim, fg_lift, fg_alpha);
+    }
+
     lin *= exp2(p.exposure_ev);
 
     float3 wb = float3(
@@ -1306,21 +1462,34 @@ kernel void cinema_cas_and_grade(
 
     float y_lin = luma(lin);
     if (abs(p.shadows) > 0.005) {
-        float sh_mask = pow(1.0 - clamp(y_lin, 0.0, 1.0), 2.4);
+        float sh_mask = pow(1.0 - clamp(y_lin, 0.0, 1.0), 2.2);
         lin *= (1.0 + p.shadows * 0.85 * sh_mask);
     }
     if (abs(p.highlights) > 0.005) {
-        float hi_mask = smoothstep(0.35, 1.0, y_lin);
-        lin *= (1.0 + p.highlights * 0.55 * hi_mask);
+        float hi_mask = smoothstep(0.32, 1.0, y_lin);
+        lin *= (1.0 + p.highlights * 0.62 * hi_mask);
+    }
+
+    // 4B. Black Pro-Mist 1/8 Highlight Bloom + Warm RED Halation (eliminates sterile digital edges!)
+    if (p.cinema_bloom > 0.01 && !is_chroma_green) {
+        float3 bloom = bloom_tex.sample(lin_s, src_uv_g).rgb;
+        lin += bloom * (p.cinema_bloom * 0.26);
     }
 
     lin = apply_color_preset(lin, p.color_preset);
     lin = filmic_highlight_rolloff(lin);
     float3 graded = linear_to_srgb(lin);
 
+    // 4C. Subtle Cinema Skin-Tone Vectorscope Polish (corrects green/magenta webcam skin toward warm healthy glow)
+    if (p.color_preset == 5u && skin > 0.08) {
+        float ys = luma(graded);
+        float3 cinema_skin = graded * float3(1.032, 0.996, 0.962);
+        graded = mix(graded, clamp(cinema_skin, 0.0, 1.0), skin * 0.48 * smoothstep(0.10, 0.80, ys));
+    }
+
     if (abs(p.contrast) > 0.005) {
-        float pivot = 0.46;
-        float slope = 1.0 + p.contrast * 0.65;
+        float pivot = (p.color_preset == 5u) ? 0.43 : 0.46;
+        float slope = 1.0 + p.contrast * 0.68;
         graded = clamp((graded - pivot) * slope + pivot, 0.0, 1.0);
     }
 
@@ -1328,8 +1497,8 @@ kernel void cinema_cas_and_grade(
     float max_c = max(graded.r, max(graded.g, graded.b));
     float min_c = min(graded.r, min(graded.g, graded.b));
     float sat_local = (max_c > 1e-4) ? (max_c - min_c) / max_c : 0.0;
-    float vib_boost = p.vibrance * (1.0 - sat_local) * (1.0 - 0.55 * skin);
-    float total_sat = max(0.0, 1.0 + p.saturation * 0.8 + vib_boost * 0.7);
+    float vib_boost = p.vibrance * (1.0 - sat_local) * (1.0 - 0.50 * skin);
+    float total_sat = max(0.0, 1.0 + p.saturation * 0.8 + vib_boost * 0.72);
     graded = clamp(mix(float3(y_g), graded, total_sat), 0.0, 1.0);
 
     if (p.has_custom_lut != 0u && p.lut_intensity > 0.005) {
@@ -1339,16 +1508,17 @@ kernel void cinema_cas_and_grade(
     }
 
     if (p.lens_vignette > 0.005 && !is_chroma_green) {
-        float2 nuv = out_uv - 0.5;
+        float2 nuv = (out_uv - 0.5) * float2(1.0, 1.12);
         float r2 = dot(nuv, nuv);
-        float vig = 1.0 - smoothstep(0.18, 0.68, r2) * (p.lens_vignette * 0.42);
+        float vig = 1.0 - smoothstep(0.16, 0.66, r2) * (p.lens_vignette * 0.46);
         graded *= vig;
     }
 
+    // Soft organic 2x2-clumped 35mm silver-halide grain (OFF by default: micro_grain == 0.0!)
     if (p.micro_grain > 0.005 && !is_chroma_green) {
-        float g_n = hash_grain(gid, p.frame_counter);
-        float mid_w = 1.0 - abs(2.0 * y_g - 1.0);
-        graded = clamp(graded + g_n * (p.micro_grain * 0.028 * (0.4 + 0.6 * mid_w)), 0.0, 1.0);
+        float g_n = hash_grain(gid / 2u, p.frame_counter);
+        float mid_w = 4.0 * y_g * (1.0 - y_g);
+        graded = clamp(graded + g_n * (p.micro_grain * 0.016 * (0.25 + 0.75 * mid_w)), 0.0, 1.0);
     }
 
     if (composite_bg && is_chroma_green) {

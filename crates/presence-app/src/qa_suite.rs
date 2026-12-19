@@ -399,3 +399,162 @@ fn visual_qa_full_render_suite() {
 
     let _ = pack_vrm_vertices(&[]);
 }
+
+#[test]
+#[ignore]
+fn visual_qa_red_cinema_4k() {
+    let out_dir = std::path::PathBuf::from(
+        "/Users/rywo/.gemini/antigravity/brain/0898b473-60c2-4677-ae11-3b222bc73cf6/scratch/red_qa",
+    );
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let raw_path = Path::new(
+        "/Users/rywo/.gemini/antigravity/brain/0898b473-60c2-4677-ae11-3b222bc73cf6/webcam_home_office_test_v2_1797615709248.jpg",
+    );
+    // Simulate a cheap, soft, noisy 1080p webcam feed (downscale 960x540 -> upscale 1920x1080 + CMOS noise!)
+    let img = image::open(raw_path).expect("portrait");
+    let soft = img
+        .resize_exact(960, 540, FilterType::Triangle)
+        .resize_exact(1920, 1080, FilterType::Triangle)
+        .to_rgba8();
+    let (w, h) = (1920u32, 1080u32);
+    let mut raw_bgra = soft.into_raw();
+    let mut seed: u32 = 0x9e3779b9;
+    for px in raw_bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let luma_n = (((seed >> 24) & 0xFF) as i32 - 128) / 18; // ±7 luma webcam noise
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let chroma_n = (((seed >> 24) & 0xFF) as i32 - 128) / 28; // subtle webcam color blotch
+        px[0] = (px[0] as i32 + luma_n + chroma_n).clamp(0, 255) as u8;
+        px[1] = (px[1] as i32 + luma_n).clamp(0, 255) as u8;
+        px[2] = (px[2] as i32 + luma_n - chroma_n).clamp(0, 255) as u8;
+    }
+
+    let mut proc = StudioProcessor::new();
+    let mut depth_eng = DepthAnythingEngine::load_default();
+    let mut gpu = MetalStudioEngine::new().expect("Metal GPU init");
+
+    let face = FaceTrackingResult {
+        face_detected: true,
+        face_bounds: BoundingBox {
+            x: 0.31,
+            y: 0.24,
+            width: 0.16,
+            height: 0.42,
+        },
+        ..Default::default()
+    };
+    let frame = VideoFrame {
+        width: w,
+        height: h,
+        data: raw_bgra.clone(),
+        captured_at: Instant::now(),
+    };
+    let cfg = StudioConfig::default();
+    let (ai_out, ()) = proc.process_camera_stage_frontier(
+        &frame,
+        &face,
+        &cfg,
+        |_| {},
+        || segment_person_ane(&frame.data, w, h, true),
+        || depth_eng.as_mut().and_then(|d| d.estimate_depth(&frame.data, w, h)),
+    );
+    let fg = ai_out.face_geom;
+    if let Some((mw, mh, ref mask)) = ai_out.rvm_mask {
+        gpu.push_person_mask(mask, mw, mh);
+    }
+    let depth_focus = ai_out.depth_focus;
+    if let Some((dw, dh, ref depth_r16)) = ai_out.depth_map {
+        gpu.push_depth_map(depth_r16, dw, dh);
+    }
+    gpu.push_source_frame(&raw_bgra, None, &raw_bgra, w, h, true);
+
+    let make_params = |bg_mode: BackgroundMode, split: bool| -> MetalStudioParams {
+        MetalStudioParams {
+            src_w: w,
+            src_h: h,
+            out_w: 3840,
+            out_h: 2160,
+            preview_w: 1280,
+            preview_h: 720,
+            denoise_strength: cfg.denoise_strength,
+            upscale_sharpness: cfg.upscale_sharpness,
+            skin_protection: cfg.skin_protection,
+            micro_grain: cfg.micro_grain,
+            lens_vignette: cfg.lens_vignette,
+            exposure_ev: cfg.exposure_ev,
+            contrast: cfg.contrast,
+            highlights: cfg.highlights,
+            shadows: cfg.shadows,
+            temperature: cfg.temperature,
+            tint: cfg.tint,
+            saturation: cfg.saturation,
+            vibrance: cfg.vibrance,
+            clarity: cfg.clarity,
+            color_preset: cfg.color_preset.as_shader_id(),
+            bg_mode: bg_mode.as_shader_id(),
+            bg_blur_strength: cfg.bg_blur_strength,
+            bg_edge_refine: cfg.bg_edge_refine,
+            bg_light_wrap: cfg.bg_light_wrap,
+            face_valid: u32::from(fg.valid),
+            face_cx: if fg.valid { fg.face_cx } else { 0.39 },
+            face_cy: if fg.valid { fg.face_cy } else { 0.45 },
+            face_rx: if fg.valid { fg.face_rx } else { 0.085 },
+            face_ry: if fg.valid { fg.face_ry } else { 0.19 },
+            depth_focus,
+            cinema_bloom: cfg.cinema_bloom,
+            subject_separation: cfg.subject_separation,
+            neural_sr_enabled: u32::from(cfg.neural_sr_enabled),
+            show_before_after: u32::from(split),
+            ..Default::default()
+        }
+    };
+
+    // Warm-up once so MPSGraph compiles its kernels
+    let _ = gpu.render_preview(make_params(BackgroundMode::Blur, false));
+
+    let t0 = Instant::now();
+    let (split_img, gpu_ms) = gpu.render_preview(make_params(BackgroundMode::Blur, true));
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!("RED 4K Split (Blur ON, Neural 2x SR={}, MetalFX={}): wall={wall_ms:.2}ms gpu={gpu_ms:.2}ms",
+             gpu.neural_sr_active(), gpu.metalfx_active());
+    save_bgra_png(&out_dir.join("01_red_split_compare.png"), 1280, 720, &split_img);
+
+    let (full_img, _) = gpu.render_preview(make_params(BackgroundMode::Blur, false));
+    save_bgra_png(&out_dir.join("02_red_full_4k_preview.png"), 1280, 720, &full_img);
+
+    let (room_img, _) = gpu.render_preview(make_params(BackgroundMode::Off, false));
+    save_bgra_png(&out_dir.join("04_red_no_blur_raw_room.png"), 1280, 720, &room_img);
+
+    // 1:1 native 4K pixel-peep crop comparing noisy webcam vs Neural 2x SR + RED Cinema 4K!
+    let (fw, fh, full_4k) = gpu.read_full_resolution_bgra(3840, 2160).expect("4k readback");
+    let raw_4k = image::imageops::resize(
+        &RgbaImage::from_raw(w, h, {
+            let mut r = raw_bgra.clone();
+            for p in r.chunks_exact_mut(4) { p.swap(0, 2); }
+            r
+        }).unwrap(),
+        fw,
+        fh,
+        FilterType::Triangle,
+    );
+    let mut red_4k_rgba = full_4k;
+    for p in red_4k_rgba.chunks_exact_mut(4) { p.swap(0, 2); }
+    let red_4k = RgbaImage::from_raw(fw, fh, red_4k_rgba).unwrap();
+
+    // Crop right over the subject's eyes, glasses, nose, mouth & hair at 1:1 4K resolution!
+    let (cx, cy, cw, ch) = (1540u32, 560u32, 680u32, 680u32);
+    let mut cmp = RgbaImage::new(cw * 2 + 4, ch);
+    for y in 0..ch {
+        for x in 0..cw {
+            cmp.put_pixel(x, y, *raw_4k.get_pixel(cx + x, cy + y));
+            cmp.put_pixel(cw + 4 + x, y, *red_4k.get_pixel(cx + x, cy + y));
+        }
+        for dx in 0..4 {
+            cmp.put_pixel(cw + dx, y, image::Rgba([240, 240, 245, 255]));
+        }
+    }
+    cmp.save(out_dir.join("03_red_1to1_crop_compare.png")).unwrap();
+    println!("Saved RED Cinema 4K QA renders to {}", out_dir.display());
+}

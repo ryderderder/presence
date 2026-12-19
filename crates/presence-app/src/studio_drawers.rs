@@ -739,57 +739,76 @@ impl PresenceApp {
         if cfg.color_grading_enabled {
             root = root
                 .child(
-                    segmented_track()
-                        .child(segmented_item(
-                            "cp-nat",
-                            "Natural",
-                            cfg.color_preset == ColorPreset::Natural,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::Natural;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "cp-warm",
-                            "Warm",
-                            cfg.color_preset == ColorPreset::StudioWarm,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::StudioWarm;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "cp-cin",
-                            "Cinema",
-                            cfg.color_preset == ColorPreset::CinemaTeal,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::CinemaTeal;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "cp-crisp",
-                            "Crisp",
-                            cfg.color_preset == ColorPreset::CrispClean,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::CrispClean;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(segmented_item(
-                            "cp-noir",
-                            "Noir",
-                            cfg.color_preset == ColorPreset::MoodyNoir,
-                            cx.listener(|this, _, _, cx| {
-                                this.config.color_preset = ColorPreset::MoodyNoir;
-                                this.mark_changed();
-                                cx.notify();
-                            }),
-                        )),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            segmented_track()
+                                .child(segmented_item(
+                                    "cp-red",
+                                    "RED",
+                                    cfg.color_preset == ColorPreset::RedCinema,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.color_preset = ColorPreset::RedCinema;
+                                        this.mark_changed();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(segmented_item(
+                                    "cp-cin",
+                                    "Cinema",
+                                    cfg.color_preset == ColorPreset::CinemaTeal,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.color_preset = ColorPreset::CinemaTeal;
+                                        this.mark_changed();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(segmented_item(
+                                    "cp-nat",
+                                    "Natural",
+                                    cfg.color_preset == ColorPreset::Natural,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.color_preset = ColorPreset::Natural;
+                                        this.mark_changed();
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .child(
+                            segmented_track()
+                                .child(segmented_item(
+                                    "cp-warm",
+                                    "Warm",
+                                    cfg.color_preset == ColorPreset::StudioWarm,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.color_preset = ColorPreset::StudioWarm;
+                                        this.mark_changed();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(segmented_item(
+                                    "cp-crisp",
+                                    "Crisp",
+                                    cfg.color_preset == ColorPreset::CrispClean,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.color_preset = ColorPreset::CrispClean;
+                                        this.mark_changed();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(segmented_item(
+                                    "cp-noir",
+                                    "Noir",
+                                    cfg.color_preset == ColorPreset::MoodyNoir,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.color_preset = ColorPreset::MoodyNoir;
+                                        this.mark_changed();
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
                 )
                 .child(studio_slider(
                     "sl-ev",
@@ -1259,6 +1278,16 @@ impl PresenceApp {
                     ),
             )
             .child(toggle_row(
+                "sw-neural-sr",
+                "Neural Portrait Detail",
+                cfg.neural_sr_enabled,
+                cx.listener(|this, _, _, cx| {
+                    this.config.neural_sr_enabled = !this.config.neural_sr_enabled;
+                    this.mark_changed();
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_row(
                 "sw-fg",
                 "Smooth 60 fps Motion",
                 cfg.frame_gen_enabled,
@@ -1335,6 +1364,30 @@ impl PresenceApp {
                 false,
                 self.on_slider(cx, |this, v| {
                     this.config.denoise_strength = v;
+                }),
+            ))
+            .child(studio_slider(
+                "sl-bloom",
+                "Halation & Glow",
+                format!("{:.0}%", cfg.cinema_bloom * 100.0),
+                cfg.cinema_bloom,
+                0.0,
+                1.0,
+                false,
+                self.on_slider(cx, |this, v| {
+                    this.config.cinema_bloom = v;
+                }),
+            ))
+            .child(studio_slider(
+                "sl-sep",
+                "Subject Depth",
+                format!("{:.0}%", cfg.subject_separation * 100.0),
+                cfg.subject_separation,
+                0.0,
+                1.0,
+                false,
+                self.on_slider(cx, |this, v| {
+                    this.config.subject_separation = v;
                 }),
             ))
             .child(studio_slider(

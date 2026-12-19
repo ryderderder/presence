@@ -23,7 +23,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" \
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Presence"
 
 if [ -d "$ROOT_DIR/models" ]; then
-    for m in face_landmarks.onnx face_parsing.onnx rvm_resnet50_fp32.onnx mobileone_s0_gaze.onnx; do
+    for m in face_landmarks.onnx face_parsing.onnx rvm_resnet50_fp32.onnx mobileone_s0_gaze.onnx nomos2x_fp16.bin; do
         if [ -f "$ROOT_DIR/models/$m" ]; then
             cp -f "$ROOT_DIR/models/$m" "$APP_DIR/Contents/Resources/models/"
         fi

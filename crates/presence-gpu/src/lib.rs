@@ -155,6 +155,16 @@ pub struct MetalStudioParams {
     // Depth Anything V2 CoreML ANE 3D Monocular Depth
     pub has_depth: u32,
     pub depth_focus: f32,
+
+    // Cinema Optics (Black Pro-Mist Halation Bloom, Gaffer Subject Separation) & Neural 2x Portrait SR
+    pub cinema_bloom: f32,
+    pub subject_separation: f32,
+    pub neural_sr_enabled: u32,
+    pub neural_sr_active: u32,
+    pub neural_sr_x0: f32,
+    pub neural_sr_y0: f32,
+    pub neural_sr_x1: f32,
+    pub neural_sr_y1: f32,
 }
 
 impl Default for MetalStudioParams {
@@ -168,13 +178,13 @@ impl Default for MetalStudioParams {
             preview_h: 720,
             interp_alpha: 1.0,
             motion_sensitivity: 1.0,
-            denoise_strength: 0.45,
+            denoise_strength: 0.65,
             frame_gen_active: 1,
             has_vt_mid: 0,
-            upscale_sharpness: 0.65,
-            skin_protection: 0.80,
-            micro_grain: 0.15,
-            lens_vignette: 0.18,
+            upscale_sharpness: 0.44,
+            skin_protection: 0.88,
+            micro_grain: 0.0,
+            lens_vignette: 0.24,
             gimbal_cx: 0.5,
             gimbal_cy: 0.5,
             gimbal_zoom: 1.0,
@@ -273,6 +283,14 @@ impl Default for MetalStudioParams {
             has_lower_third: 0,
             has_depth: 0,
             depth_focus: 0.0,
+            cinema_bloom: 0.42,
+            subject_separation: 0.45,
+            neural_sr_enabled: 1,
+            neural_sr_active: 0,
+            neural_sr_x0: 0.30,
+            neural_sr_y0: 0.08,
+            neural_sr_x1: 0.70,
+            neural_sr_y1: 0.78,
         }
     }
 }
@@ -289,6 +307,7 @@ mod ffi {
         pub fn presence_gpu_destroy(handle: *mut c_void);
         pub fn presence_gpu_device_name(handle: *mut c_void, out_buf: *mut c_char, buf_len: u32);
         pub fn presence_gpu_metalfx_active(handle: *mut c_void) -> bool;
+        pub fn presence_gpu_neural_sr_active(handle: *mut c_void) -> bool;
         pub fn presence_gpu_upload_lut(
             handle: *mut c_void,
             rgba32f: *const f32,
@@ -417,6 +436,17 @@ impl MetalStudioEngine {
         #[cfg(target_os = "macos")]
         unsafe {
             ffi::presence_gpu_metalfx_active(self.handle)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    pub fn neural_sr_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        unsafe {
+            ffi::presence_gpu_neural_sr_active(self.handle)
         }
         #[cfg(not(target_os = "macos"))]
         {

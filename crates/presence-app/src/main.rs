@@ -1004,6 +1004,18 @@ impl PresenceApp {
             has_lower_third: 0,
             has_depth: 0,
             depth_focus: self.last_depth_focus,
+            cinema_bloom: if grade_on { self.config.cinema_bloom } else { 0.0 },
+            subject_separation: if grade_on {
+                self.config.subject_separation
+            } else {
+                0.0
+            },
+            neural_sr_enabled: u32::from(self.config.neural_sr_enabled),
+            neural_sr_active: 0,
+            neural_sr_x0: 0.30,
+            neural_sr_y0: 0.08,
+            neural_sr_x1: 0.70,
+            neural_sr_y1: 0.78,
         };
 
         if let Some(gpu) = &mut self.gpu {
@@ -1164,6 +1176,7 @@ impl Render for PresenceApp {
             .map(|g| g.device_name.clone())
             .unwrap_or_else(|| "Apple Silicon".to_string());
         let metalfx_on = self.gpu.as_ref().is_some_and(|g| g.metalfx_active());
+        let neural_sr_on = self.gpu.as_ref().is_some_and(|g| g.neural_sr_active());
         let vt_ml_on = self.worker.vt_ml_supported();
 
         // Active indicator dots on the 5 top studio tabs
@@ -1818,6 +1831,9 @@ impl Render for PresenceApp {
             let mut chips = vec![gpu_name];
             if metalfx_on {
                 chips.push("MetalFX 4K".to_string());
+            }
+            if neural_sr_on {
+                chips.push("Neural 2× SR".to_string());
             }
             if vt_ml_on {
                 chips.push("VideoToolbox ML".to_string());

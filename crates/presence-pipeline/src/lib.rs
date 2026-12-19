@@ -82,6 +82,7 @@ pub enum ColorPreset {
     CinemaTeal,
     CrispClean,
     MoodyNoir,
+    RedCinema,
 }
 
 impl ColorPreset {
@@ -92,6 +93,7 @@ impl ColorPreset {
             ColorPreset::CinemaTeal => 2,
             ColorPreset::CrispClean => 3,
             ColorPreset::MoodyNoir => 4,
+            ColorPreset::RedCinema => 5,
         }
     }
 
@@ -102,6 +104,7 @@ impl ColorPreset {
             ColorPreset::CinemaTeal => "Cinema",
             ColorPreset::CrispClean => "Crisp",
             ColorPreset::MoodyNoir => "Noir",
+            ColorPreset::RedCinema => "RED",
         }
     }
 }
@@ -363,11 +366,14 @@ pub struct StudioConfig {
 
     // 4K Cinema Super-Resolution & Sensor ISP
     pub upscale_resolution: UpscaleResolution,
+    pub neural_sr_enabled: bool,
     pub upscale_sharpness: f32,
     pub denoise_strength: f32,
     pub skin_protection: f32,
     pub micro_grain: f32,
     pub lens_vignette: f32,
+    pub cinema_bloom: f32,
+    pub subject_separation: f32,
 
     // Optical-Flow Frame Generation (30 -> 60 FPS)
     pub frame_gen_enabled: bool,
@@ -488,26 +494,29 @@ impl Default for StudioConfig {
             bg_media_path: None,
 
             upscale_resolution: UpscaleResolution::Uhd4K,
-            upscale_sharpness: 0.68,
-            denoise_strength: 0.45,
-            skin_protection: 0.85,
-            micro_grain: 0.14,
-            lens_vignette: 0.16,
+            neural_sr_enabled: true,
+            upscale_sharpness: 0.44,
+            denoise_strength: 0.65,
+            skin_protection: 0.88,
+            micro_grain: 0.0,
+            lens_vignette: 0.24,
+            cinema_bloom: 0.42,
+            subject_separation: 0.45,
 
             frame_gen_enabled: true,
             motion_sensitivity: 1.0,
 
             color_grading_enabled: true,
-            color_preset: ColorPreset::Natural,
-            exposure_ev: 0.05,
-            contrast: 0.10,
-            highlights: -0.08,
-            shadows: 0.10,
-            temperature: 0.0,
-            tint: 0.0,
-            saturation: 0.0,
-            vibrance: 0.12,
-            clarity: 0.18,
+            color_preset: ColorPreset::RedCinema,
+            exposure_ev: 0.04,
+            contrast: 0.16,
+            highlights: -0.14,
+            shadows: -0.06,
+            temperature: 0.04,
+            tint: -0.02,
+            saturation: 0.04,
+            vibrance: 0.16,
+            clarity: 0.22,
             lut_path: None,
             lut_intensity: 0.85,
 
@@ -597,14 +606,18 @@ impl Default for ProfileStore {
                         bg_mode: BackgroundMode::Blur,
                         bg_blur_strength: 0.82,
                         upscale_resolution: UpscaleResolution::Uhd4K,
-                        upscale_sharpness: 0.72,
-                        micro_grain: 0.22,
-                        lens_vignette: 0.30,
-                        color_preset: ColorPreset::CinemaTeal,
-                        contrast: 0.22,
-                        shadows: 0.05,
-                        highlights: -0.15,
-                        clarity: 0.24,
+                        neural_sr_enabled: true,
+                        upscale_sharpness: 0.48,
+                        denoise_strength: 0.68,
+                        micro_grain: 0.0,
+                        lens_vignette: 0.34,
+                        cinema_bloom: 0.56,
+                        subject_separation: 0.58,
+                        color_preset: ColorPreset::RedCinema,
+                        contrast: 0.24,
+                        shadows: -0.10,
+                        highlights: -0.18,
+                        clarity: 0.28,
                         ..StudioConfig::default()
                     },
                 },
@@ -630,10 +643,13 @@ impl Default for ProfileStore {
                         auto_level_horizon: false,
                         bg_mode: BackgroundMode::Off,
                         upscale_resolution: UpscaleResolution::Native,
+                        neural_sr_enabled: false,
                         upscale_sharpness: 0.0,
                         denoise_strength: 0.0,
                         micro_grain: 0.0,
                         lens_vignette: 0.0,
+                        cinema_bloom: 0.0,
+                        subject_separation: 0.0,
                         frame_gen_enabled: false,
                         color_grading_enabled: false,
                         exposure_ev: 0.0,

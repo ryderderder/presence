@@ -3,6 +3,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import "neural_sr.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -133,6 +134,15 @@ typedef struct {
 
     uint32_t has_depth;
     float depth_focus;
+
+    float cinema_bloom;
+    float subject_separation;
+    uint32_t neural_sr_enabled;
+    uint32_t neural_sr_active;
+    float neural_sr_x0;
+    float neural_sr_y0;
+    float neural_sr_x1;
+    float neural_sr_y1;
 } PresenceGpuParams;
 
 typedef struct {
@@ -166,8 +176,22 @@ typedef struct {
 @property (nonatomic, strong) id<MTLComputePipelineState> psoVtuber;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoPrepareGimbal;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoUpscaleEasu;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoExtractSrRoi;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoUnpackSrRoi;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBloomExtract;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBloomBlurH;
+@property (nonatomic, strong) id<MTLComputePipelineState> psoBloomBlurV;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoCasGrade;
 @property (nonatomic, strong) id<MTLComputePipelineState> psoPreview;
+
+// Native Metal MPSGraph FP16 2x Neural Portrait Super-Resolution (2xNomosUni_compact_otf_medium)
+@property (nonatomic, assign) PresenceNeuralSR *neuralSr;
+@property (nonatomic, strong) id<MTLTexture> neuralSrTex;
+@property (nonatomic, assign) BOOL neuralSrActive;
+
+// Quarter-res Black Pro-Mist / Halation optical bloom textures
+@property (nonatomic, strong) id<MTLTexture> bloomTmpTex;
+@property (nonatomic, strong) id<MTLTexture> bloomTex;
 
 // Hardware 3D VRM Rasterizer
 @property (nonatomic, strong) id<MTLRenderPipelineState> vrmRenderPso;
@@ -322,15 +346,29 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     _psoVtuber        = make_pso(@"render_vtuber_avatar");
     _psoPrepareGimbal = make_pso(@"prepare_gimbal_frame");
     _psoUpscaleEasu   = make_pso(@"cinema_upscale_easu");
+    _psoExtractSrRoi  = make_pso(@"extract_neural_sr_roi");
+    _psoUnpackSrRoi   = make_pso(@"unpack_neural_sr_roi");
+    _psoBloomExtract  = make_pso(@"cinema_bloom_extract");
+    _psoBloomBlurH    = make_pso(@"cinema_bloom_blur_h");
+    _psoBloomBlurV    = make_pso(@"cinema_bloom_blur_v");
     _psoCasGrade      = make_pso(@"cinema_cas_and_grade");
     _psoPreview       = make_pso(@"render_preview_stage");
 
     if (!_psoLumaHalf || !_psoLumaDown || !_psoFlowEst || !_psoFlowSmooth ||
         !_psoSynthDenoise || !_psoFaceStyle || !_psoBokeh || !_psoVtuber ||
-        !_psoPrepareGimbal || !_psoUpscaleEasu || !_psoCasGrade || !_psoPreview) {
+        !_psoPrepareGimbal || !_psoUpscaleEasu || !_psoExtractSrRoi || !_psoUnpackSrRoi ||
+        !_psoBloomExtract || !_psoBloomBlurH || !_psoBloomBlurV ||
+        !_psoCasGrade || !_psoPreview) {
         if (errorOut) *errorOut = @"Failed to create one or more Metal compute pipelines";
         return nil;
     }
+
+    // Initialize optional native MPSGraph FP16 2x Neural Portrait SR (graceful fallback if weights absent)
+    _neuralSr = presence_neural_sr_create(_device, nil);
+    _neuralSrTex = make_tex2d(_device, MTLPixelFormatRGBA16Float, 768, 768,
+                              MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite,
+                              MTLResourceStorageModePrivate);
+    _neuralSrActive = NO;
 
     // Create 3D VRM hardware rasterizer pipeline
     id<MTLFunction> vrmVert = [lib newFunctionWithName:@"vrm_vertex_main"];
@@ -446,6 +484,8 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     uint32_t w2 = MAX(w / 8, 1u), h2 = MAX(h / 8, 1u);
 
     _bokehTex    = make_tex2d(_device, MTLPixelFormatRGBA16Float, w0, h0, rw, MTLResourceStorageModePrivate);
+    _bloomTmpTex = make_tex2d(_device, MTLPixelFormatRGBA16Float, w1, h1, rw, MTLResourceStorageModePrivate);
+    _bloomTex    = make_tex2d(_device, MTLPixelFormatRGBA16Float, w1, h1, rw, MTLResourceStorageModePrivate);
     _prevLuma0   = make_tex2d(_device, MTLPixelFormatR16Float, w0, h0, rw, MTLResourceStorageModePrivate);
     _prevLuma1   = make_tex2d(_device, MTLPixelFormatR16Float, w1, h1, rw, MTLResourceStorageModePrivate);
     _prevLuma2   = make_tex2d(_device, MTLPixelFormatR16Float, w2, h2, rw, MTLResourceStorageModePrivate);
@@ -595,6 +635,13 @@ static void dispatch_2d(id<MTLComputeCommandEncoder> enc, id<MTLComputePipelineS
     _hasLowerThird = YES;
 }
 
+- (void)dealloc {
+    if (_neuralSr) {
+        presence_neural_sr_destroy(_neuralSr);
+        _neuralSr = NULL;
+    }
+}
+
 @end
 
 void *presence_gpu_create(const char *shader_source, char *err_buf, uint32_t err_buf_len) {
@@ -636,6 +683,14 @@ bool presence_gpu_metalfx_active(void *handle) {
         if (!handle) return false;
         PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
         return ctx.metalfxActive ? true : false;
+    }
+}
+
+bool presence_gpu_neural_sr_active(void *handle) {
+    @autoreleasepool {
+        if (!handle) return false;
+        PresenceMetalContext *ctx = (__bridge PresenceMetalContext *)handle;
+        return ctx.neuralSrActive ? true : false;
     }
 }
 
@@ -1021,6 +1076,70 @@ float presence_gpu_render(void *handle,
             }
         }
 
+        // Pass 1D: Quarter-res Black Pro-Mist 1/8 Highlight Bloom + Warm RED Halation
+        if (p.cinema_bloom > 0.01f && p.avatar_mode == 0u) {
+            uint32_t bw = (uint32_t)ctx.bloomTex.width;
+            uint32_t bh = (uint32_t)ctx.bloomTex.height;
+            [enc setTexture:activeCleanTex atIndex:0];
+            [enc setTexture:ctx.bloomTex atIndex:1];
+            [enc setBytes:&p length:sizeof(p) atIndex:0];
+            dispatch_2d(enc, ctx.psoBloomExtract, bw, bh);
+
+            [enc setTexture:ctx.bloomTex atIndex:0];
+            [enc setTexture:ctx.bloomTmpTex atIndex:1];
+            dispatch_2d(enc, ctx.psoBloomBlurH, bw, bh);
+
+            [enc setTexture:ctx.bloomTmpTex atIndex:0];
+            [enc setTexture:ctx.bloomTex atIndex:1];
+            dispatch_2d(enc, ctx.psoBloomBlurV, bw, bh);
+        }
+
+        // Pass 1E: Native Metal MPSGraph FP16 2x Neural Portrait SR (2xNomosUni_compact_otf_medium)
+        // Tracks hero face/eyes/glasses/hair crop (384x384 -> 768x768) in unified GPU memory!
+        BOOL runNeuralSr = (p.neural_sr_enabled != 0u &&
+                            (p.out_w > p.src_w || p.out_h > p.src_h) &&
+                            p.avatar_mode == 0u &&
+                            ctx.neuralSr != NULL &&
+                            presence_neural_sr_is_ready(ctx.neuralSr));
+        if (runNeuralSr) {
+            float aspect = (float)p.src_w / (float)MAX(p.src_h, 1u);
+            float baseH = (p.face_valid != 0u && p.face_ry > 0.05f)
+                ? fminf(fmaxf(p.face_ry * 3.15f, 0.36f), 0.72f)
+                : 0.56f;
+            float roiH = baseH;
+            float roiW = fminf(roiH / aspect, 0.90f);
+            float fcx = fminf(fmaxf(p.face_cx, roiW * 0.5f), 1.0f - roiW * 0.5f);
+            float fcy = fminf(fmaxf(p.face_cy, roiH * 0.5f), 1.0f - roiH * 0.5f);
+            p.neural_sr_x0 = fcx - roiW * 0.5f;
+            p.neural_sr_y0 = fcy - roiH * 0.5f;
+            p.neural_sr_x1 = fcx + roiW * 0.5f;
+            p.neural_sr_y1 = fcy + roiH * 0.5f;
+            p.neural_sr_active = 1u;
+            ctx.neuralSrActive = YES;
+
+            id<MTLBuffer> srInBuf = presence_neural_sr_input_buffer(ctx.neuralSr);
+            id<MTLBuffer> srOutBuf = presence_neural_sr_output_buffer(ctx.neuralSr);
+            [enc setTexture:activeCleanTex atIndex:0];
+            [enc setBuffer:srInBuf offset:0 atIndex:0];
+            [enc setBytes:&p length:sizeof(p) atIndex:1];
+            dispatch_2d(enc, ctx.psoExtractSrRoi, 384, 384);
+            [enc endEncoding];
+
+            // Commit Pass 1 without waiting, enqueue MPSGraph FP16 2x SR on the same serial GPU queue,
+            // then continue directly with unpack + MetalFX 4K + cinema composite in exact order!
+            [cb commit];
+            presence_neural_sr_encode(ctx.neuralSr, ctx.queue);
+
+            cb = [ctx.queue commandBuffer];
+            enc = [cb computeCommandEncoder];
+            [enc setBuffer:srOutBuf offset:0 atIndex:0];
+            [enc setTexture:ctx.neuralSrTex atIndex:0];
+            dispatch_2d(enc, ctx.psoUnpackSrRoi, 768, 768);
+        } else {
+            p.neural_sr_active = 0u;
+            ctx.neuralSrActive = NO;
+        }
+
         // Pass 2A: Studio Gimbal PTZ + Mirror + Edge Despill at source resolution
         [enc setTexture:activeCleanTex atIndex:0];
         [enc setTexture:ctx.gimbalTex atIndex:1];
@@ -1047,7 +1166,7 @@ float presence_gpu_render(void *handle,
             }
         }
 
-        // Pass 3: 4K Background + VTuber + Creative Filters + CAS + Filmic Grade + PiP + Lower-Third
+        // Pass 3: 4K Background + 2x Neural Portrait SR + VTuber + Creative Filters + Cinema Bloom + RED Grade
         [enc setTexture:resolvedUpTex atIndex:0];
         [enc setTexture:ctx.rawTex atIndex:1];
         [enc setTexture:ctx.lutTex atIndex:2];
@@ -1059,6 +1178,8 @@ float presence_gpu_render(void *handle,
         [enc setTexture:ctx.pipTex atIndex:8];
         [enc setTexture:ctx.lowerThirdTex atIndex:9];
         [enc setTexture:ctx.depthTex atIndex:10];
+        [enc setTexture:ctx.neuralSrTex atIndex:11];
+        [enc setTexture:ctx.bloomTex atIndex:12];
         [enc setBytes:&p length:sizeof(p) atIndex:0];
         dispatch_2d(enc, ctx.psoCasGrade, p.out_w, p.out_h);
 

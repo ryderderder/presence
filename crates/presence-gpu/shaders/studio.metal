@@ -138,6 +138,16 @@ struct StudioParams {
     // Depth Anything V2 CoreML ANE 3D Monocular Depth (1.0 = closest near lens, 0.0 = farthest wall)
     uint  has_depth;
     float depth_focus;
+
+    // Cinema Optics (Black Pro-Mist Halation Bloom, Gaffer Subject Separation) & Neural 2x Portrait SR
+    float cinema_bloom;
+    float subject_separation;
+    uint  neural_sr_enabled;
+    uint  neural_sr_active;
+    float neural_sr_x0;
+    float neural_sr_y0;
+    float neural_sr_x1;
+    float neural_sr_y1;
 };
 
 struct FlowParams {
@@ -426,14 +436,18 @@ kernel void synthesize_and_denoise(
         }
     }
 
-    // Edge-preserving YCbCr chroma-targeted bilateral sensor cleanup
+    // Multi-Scale Edge-Preserving YCbCr Webcam Sensor Denoise & Compression-Block Cleanup
+    // Aggressively crushes cheap webcam CMOS chroma blotches and shadow speckle BEFORE upscaling,
+    // while keeping eyes, hair strands, glasses frames, and fabric edges crisp!
     if (p.denoise_strength > 0.02) {
         float3 center = result;
         float center_y = luma(center);
         float2 center_c = float2(center.b - center_y, center.r - center_y);
 
-        float sigma_y = 0.024 + 0.036 * p.denoise_strength;
-        float sigma_c = 0.055 + 0.095 * p.denoise_strength;
+        // Adaptive noise floor: shadows on cheap webcams carry 2x more visible CMOS grain than highlights
+        float shadow_boost = 1.0 + 0.85 * (1.0 - smoothstep(0.06, 0.50, center_y));
+        float sigma_y = (0.028 + 0.048 * p.denoise_strength) * shadow_boost;
+        float sigma_c = (0.085 + 0.145 * p.denoise_strength) * shadow_boost;
         float inv_2sy2 = 1.0 / (2.0 * sigma_y * sigma_y);
         float inv_2sc2 = 1.0 / (2.0 * sigma_c * sigma_c);
 
@@ -442,6 +456,7 @@ kernel void synthesize_and_denoise(
         float2 acc_c = center_c;
         float wc_sum = 1.0;
 
+        // Pass A: Dense 3x3 fine-grain bilateral cleanup
         for (int dy = -1; dy <= 1; dy++) {
             for (int dx = -1; dx <= 1; dx++) {
                 if (dx == 0 && dy == 0) continue;
@@ -459,10 +474,34 @@ kernel void synthesize_and_denoise(
                 float dy_val = nb_y - center_y;
                 float2 dc_val = nb_c - center_c;
 
-                float sp_w = (dx == 0 || dy == 0) ? 0.72 : 0.48;
-                float wy = sp_w * exp(-(dy_val * dy_val) * inv_2sy2) * (p.denoise_strength * 0.75);
-                float wc = sp_w * exp(-(dy_val * dy_val * 0.8 + dot(dc_val, dc_val)) * inv_2sc2) * p.denoise_strength;
+                float sp_w = (dx == 0 || dy == 0) ? 0.82 : 0.56;
+                float wy = sp_w * exp(-(dy_val * dy_val) * inv_2sy2) * (0.28 + 0.92 * p.denoise_strength);
+                float wc = sp_w * exp(-(dy_val * dy_val * 0.55 + dot(dc_val, dc_val)) * inv_2sc2) * (0.45 + 1.15 * p.denoise_strength);
 
+                acc_y += nb_y * wy;
+                wy_sum += wy;
+                acc_c += nb_c * wc;
+                wc_sum += wc;
+            }
+        }
+
+        // Pass B: Wide 8-tap ring (r=2.5px) dissolves webcam H.264/MJPEG macro-blotches & shadow mottling!
+        const float2 ring[8] = {
+            float2(-2.5,  0.0), float2( 2.5,  0.0), float2( 0.0, -2.5), float2( 0.0,  2.5),
+            float2(-1.8, -1.8), float2( 1.8, -1.8), float2(-1.8,  1.8), float2( 1.8,  1.8)
+        };
+        float wide_s = smoothstep(0.15, 0.85, p.denoise_strength);
+        if (wide_s > 0.01) {
+            for (int k = 0; k < 8; k++) {
+                float2 n_uv = uv + ring[k] * inv_src;
+                float3 nb = use_vt_mid ? mid_tex.sample(s, n_uv).rgb : curr_tex.sample(s, n_uv).rgb;
+                float nb_y = luma(nb);
+                float2 nb_c = float2(nb.b - nb_y, nb.r - nb_y);
+                float dy_val = nb_y - center_y;
+                float2 dc_val = nb_c - center_c;
+
+                float wy = 0.52 * wide_s * exp(-(dy_val * dy_val) * (inv_2sy2 * 1.15));
+                float wc = 0.88 * wide_s * exp(-(dy_val * dy_val * 0.45 + dot(dc_val, dc_val)) * (inv_2sc2 * 0.85));
                 acc_y += nb_y * wy;
                 wy_sum += wy;
                 acc_c += nb_c * wc;
@@ -877,21 +916,49 @@ inline float hash_grain(uint2 p, uint frame_id) {
 
 inline float3 apply_color_preset(float3 lin, uint preset) {
     if (preset == 1u) {
+        // Studio Warm
         float y = luma(lin);
-        float3 tint_hi = float3(1.045, 1.01, 0.94);
-        float3 tint_lo = float3(0.98, 0.99, 1.02);
-        return lin * mix(tint_lo, tint_hi, smoothstep(0.15, 0.75, y));
+        float3 tint_hi = float3(1.055, 1.012, 0.925);
+        float3 tint_lo = float3(0.96, 0.985, 1.025);
+        return lin * mix(tint_lo, tint_hi, smoothstep(0.12, 0.72, y));
     } else if (preset == 2u) {
+        // Cinema Teal & Gold
         float y = luma(lin);
-        float3 shadows = float3(0.90, 1.01, 1.08);
-        float3 highs   = float3(1.06, 1.01, 0.93);
-        return lin * mix(shadows, highs, smoothstep(0.10, 0.72, y));
+        float3 shadows = float3(0.86, 1.00, 1.12);
+        float3 highs   = float3(1.08, 1.015, 0.90);
+        return lin * mix(shadows, highs, smoothstep(0.08, 0.68, y));
     } else if (preset == 3u) {
-        return lin * float3(1.01, 1.02, 1.035) + float3(0.008);
+        // Crisp Clean
+        return lin * float3(1.01, 1.02, 1.035) + float3(0.006);
     } else if (preset == 4u) {
+        // Moody Noir
         float g = dot(lin, float3(0.28, 0.60, 0.12));
-        float s = pow(clamp(g, 0.0, 2.0), 1.12);
-        return float3(s * 0.98, s * 0.99, s * 1.02);
+        float s = pow(clamp(g, 0.0, 2.0), 1.16);
+        return float3(s * 0.97, s * 0.99, s * 1.03);
+    } else if (preset == 5u) {
+        // RED IPP2 / Netflix Cinema (Log3G10-inspired soft shoulder + velvety obsidian toe
+        // + refined slate-blue shadow depth + warm golden skin/key highlights!)
+        float y = max(luma(lin), 0.0);
+        // 1. Subtle theatrical shadow toe compression (eliminates flat milky webcam blacks!)
+        float toe = smoothstep(0.0, 0.24, y);
+        float black_pull = mix(0.72, 1.0, toe);
+        float3 c = lin * black_pull;
+        // 2. Refined cinema split-tone (subtle cool slate-teal shadows, creamy warm highlights)
+        float3 sh_tint = float3(0.89, 0.97, 1.11);
+        float3 mid_tint = float3(1.02, 1.00, 0.98);
+        float3 hi_tint = float3(1.065, 1.018, 0.925);
+        float3 zone = mix(sh_tint, mid_tint, smoothstep(0.02, 0.30, y));
+        zone = mix(zone, hi_tint, smoothstep(0.32, 0.85, y));
+        c *= zone;
+        // 3. Soft RED IPP2 highlight desaturation roll-off (prevents clipped digital yellow/white blobs)
+        float y2 = luma(c);
+        float hi_desat = smoothstep(0.62, 1.25, y2) * 0.30;
+        c = mix(c, float3(y2), hi_desat);
+        // 4. Gentle ACES-like theatrical highlight compression
+        c = (c * (1.0 + c * 0.24)) / (1.0 + c * 0.50);
+        // 5. Remove slight webcam green cast in neutral midtones
+        c.g *= 0.982;
+        return max(c, float3(0.0));
     }
     return lin;
 }
